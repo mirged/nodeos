@@ -33,20 +33,36 @@ wait_for_exit() {
     return 1
 }
 
-type_line "run /bin/hello.nxf"
+type_line "run /system/commands/hello.nxf"
 if ! wait_for_exit 1 60; then
     echo "run-lua-test: FAIL -- the musl hello program did not finish" >&2
     plain_log | grep -E "lx:|run:|panic|fault|exception" | tail -20 >&2
     exit 1
 fi
 expect "hello from musl on NodeOS"
-expect "argc=1 argv[0]=/bin/hello.nxf"
+expect "argc=1 argv[0]=/system/commands/hello.nxf"
 expect "float: 3.142 3e-05"
 expect "malloc: ok"
 expect "fopen missing: No such file or directory (errno 2)"
 
-type_line "run /bin/lua.nxf /tests/hello.lua"
-if ! wait_for_exit 2 120; then
+# posix_spawn and waitpid, as GCC's driver uses them: the child runs and its
+# exit status comes back; one exit line for the child, one for the parent.
+type_line "run /system/commands/spawn.nxf"
+if ! wait_for_exit 3 60; then
+    echo "run-lua-test: FAIL -- the spawn test did not finish" >&2
+    plain_log | grep -E "lx:|run:|panic|fault|exception" | tail -20 >&2
+    exit 1
+fi
+expect "child says hello from /home"
+expect "child exit: 7"
+expect "spawn /system/commands/nothere.nxf: No such file or directory"
+expect "missing: -1"
+expect "pipe: ok 0"
+expect "ECHILD: 1"
+expect "spawn done"
+
+type_line "run /system/commands/lua.nxf /home/examples/hello.lua"
+if ! wait_for_exit 4 120; then
     echo "run-lua-test: FAIL -- lua did not finish" >&2
     plain_log | grep -E "lx:|run:|panic|fault|exception" | tail -20 >&2
     exit 1
@@ -66,12 +82,12 @@ expect "done"
 
 # Interactive: with no script, Lua sees a terminal on stdin (isatty -> TCGETS)
 # and starts its REPL. Lines come from the console's line input, typed here.
-type_line "run /bin/lua.nxf"
+type_line "run /system/commands/lua.nxf"
 sleep 3
 type_line "x = 6*7"
 type_line "print(\"answer\", x)"
 type_line "os.exit(0)"
-if ! wait_for_exit 3 60; then
+if ! wait_for_exit 5 60; then
     echo "run-lua-test: FAIL -- the interactive lua session did not exit" >&2
     plain_log | grep -E "lx:|run:|panic|fault|exception" | tail -20 >&2
     exit 1

@@ -347,19 +347,51 @@ pub enum NxfError {
     BadSignature,
 }
 
+/// How many bytes from the start of the file hold the header and every table
+/// `header` describes: what [`Image::parse_head`] needs.
+pub fn head_len(header: &Header) -> u64 {
+    let table = |offset: u32, count: u32, stride: usize| offset as u64 + count as u64 * stride as u64;
+    [
+        HEADER_SIZE as u64,
+        table(header.segment_offset, header.segment_count, size_of::<Segment>()),
+        table(header.reloc_offset, header.reloc_count, size_of::<Relocation>()),
+        table(header.dep_offset, header.dep_count, size_of::<Dependency>()),
+        table(header.cap_offset, header.cap_count, size_of::<CapabilityRequirement>()),
+        table(header.resource_offset, 1, size_of::<ResourceEnvelope>()),
+        table(header.strtab_offset, header.strtab_size, 1),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(HEADER_SIZE as u64)
+}
+
 /// A parsed, bounds-checked view over an NXF image.
 ///
 /// Parsing performs every structural check exactly once, so the loader can walk
 /// the tables afterwards without re-validating. Nothing is copied.
 pub struct Image<'a> {
+    /// The whole file, or only its head (see [`Image::parse_head`]).
     bytes: &'a [u8],
+    /// Length of the whole file.
+    file_len: u64,
     header: Header,
 }
 
 impl<'a> Image<'a> {
-    /// Parse and validate `bytes`.
+    /// Parse and validate `bytes`, a whole image.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, NxfError> {
-        if bytes.len() < HEADER_SIZE {
+        Self::parse_head(bytes, bytes.len() as u64)
+    }
+
+    /// Parse and validate the head of an image whose file is `file_len` bytes
+    /// long: every table must lie inside `head`, and every segment's contents
+    /// inside the file. A loader that holds the file somewhere it cannot view
+    /// as one slice -- the kernel, loading from a memory object larger than
+    /// any buffer it can allocate -- reads [`head_len`] bytes, parses them
+    /// here, and copies segment contents by [`Segment::file_offset`] itself.
+    /// [`Image::segment_data`] then works only for contents inside `head`.
+    pub fn parse_head(bytes: &'a [u8], file_len: u64) -> Result<Self, NxfError> {
+        if bytes.len() < HEADER_SIZE || (bytes.len() as u64) > file_len {
             return Err(NxfError::TooShort);
         }
         // SAFETY: `Header` is `repr(C)` plain-old-data and at least
@@ -380,7 +412,7 @@ impl<'a> Image<'a> {
             return Err(NxfError::WrongAbi);
         }
 
-        let image = Self { bytes, header };
+        let image = Self { bytes, file_len, header };
         image.check_table(header.segment_offset, header.segment_count, size_of::<Segment>())?;
         image.check_table(header.reloc_offset, header.reloc_count, size_of::<Relocation>())?;
         image.check_table(header.dep_offset, header.dep_count, size_of::<Dependency>())?;
@@ -388,7 +420,11 @@ impl<'a> Image<'a> {
         image.check_table(header.resource_offset, 1, size_of::<ResourceEnvelope>())?;
         image.check_table(header.strtab_offset, header.strtab_size, 1)?;
         if header.signature_offset != 0 {
-            image.check_table(header.signature_offset, 1, size_of::<Signature>())?;
+            // At the end of the file, past the segment contents.
+            let end = (header.signature_offset as u64).checked_add(size_of::<Signature>() as u64);
+            if end.is_none_or(|end| end > file_len) {
+                return Err(NxfError::OutOfBounds);
+            }
         }
 
         // Structural rules that make the loader's job total rather than partial.
@@ -409,7 +445,7 @@ impl<'a> Image<'a> {
             }
             if segment.kind != segment_kind::BSS && segment.file_size > 0 {
                 let end = segment.file_offset.checked_add(segment.file_size).ok_or(NxfError::OutOfBounds)?;
-                if end > bytes.len() as u64 {
+                if end > file_len {
                     return Err(NxfError::OutOfBounds);
                 }
             }
@@ -450,9 +486,14 @@ impl<'a> Image<'a> {
         &self.header
     }
 
-    /// The raw bytes.
+    /// The raw bytes: the whole file, or the head [`Image::parse_head`] got.
     pub fn bytes(&self) -> &'a [u8] {
         self.bytes
+    }
+
+    /// Length of the whole file.
+    pub fn file_len(&self) -> u64 {
+        self.file_len
     }
 
     fn table<T: Copy>(&self, offset: u32, count: u32) -> impl Iterator<Item = T> + '_ {
@@ -518,6 +559,9 @@ impl<'a> Image<'a> {
     }
 
     /// Contents of a segment, as stored in the file.
+    ///
+    /// # Panics
+    /// If the contents lie past the head an [`Image::parse_head`] image holds.
     pub fn segment_data(&self, segment: &Segment) -> &'a [u8] {
         if segment.kind == segment_kind::BSS || segment.file_size == 0 {
             return &[];
@@ -533,23 +577,33 @@ impl<'a> Image<'a> {
             return None;
         }
         // SAFETY: bounds checked during parsing.
-        Some(unsafe {
-            (self.bytes.as_ptr().add(self.header.signature_offset as usize) as *const Signature).read_unaligned()
-        })
+        let at = self.header.signature_offset as usize;
+        if at + size_of::<Signature>() > self.bytes.len() {
+            return None; // past the head; whoever holds the file reads it
+        }
+        // SAFETY: inside `bytes`, checked just above.
+        Some(unsafe { (self.bytes.as_ptr().add(at) as *const Signature).read_unaligned() })
+    }
+
+    /// The two file ranges the checksum covers, as `(start, end)`: everything
+    /// before the checksum field, and everything after it up to the signature
+    /// (or the end of the file). The field itself counts as four zero bytes.
+    pub fn checksum_ranges(&self) -> [(u64, u64); 2] {
+        let after = (CHECKSUM_FIELD_OFFSET + 4) as u64;
+        let end = if self.header.signature_offset == 0 { self.file_len } else { self.header.signature_offset as u64 };
+        [(0, CHECKSUM_FIELD_OFFSET as u64), (after, end.max(after))]
     }
 
     /// Recompute the CRC-32 over the region the checksum covers.
+    ///
+    /// # Panics
+    /// On an [`Image::parse_head`] image that does not hold the whole file.
     pub fn computed_checksum(&self) -> u32 {
+        let [(start, field), (after, end)] = self.checksum_ranges();
         let mut crc = crc32::Hasher::new();
-        crc.update(&self.bytes[..CHECKSUM_FIELD_OFFSET]);
+        crc.update(&self.bytes[start as usize..field as usize]);
         crc.update(&[0u8; 4]);
-        let after = CHECKSUM_FIELD_OFFSET + 4;
-        let signature_start = if self.header.signature_offset == 0 {
-            self.bytes.len()
-        } else {
-            self.header.signature_offset as usize
-        };
-        crc.update(&self.bytes[after..signature_start]);
+        crc.update(&self.bytes[after as usize..end as usize]);
         crc.finish()
     }
 

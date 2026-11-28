@@ -53,7 +53,17 @@ fn run(mut env: Env) -> i32 {
     walk(&files, "/", 0, &mut out, &mut walked, &mut files_seen, &mut dirs_seen);
 
     let _ = writeln!(out, "tree: {dirs_seen} directories, {files_seen} files");
-    let _ = console.call(Message::new(proto::CONSOLE_WRITE_TEXT).with_payload(out.as_bytes()));
+    // Console requests have finite receive buffers (the shell writes in the
+    // same 2 KiB pieces): a full walk is several times that.
+    let mut text = out.as_str();
+    while !text.is_empty() {
+        let mut end = text.len().min(2048);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let _ = console.call(Message::new(proto::CONSOLE_WRITE_TEXT).with_payload(text[..end].as_bytes()));
+        text = &text[end..];
+    }
     println!("tree: {dirs_seen} directories, {files_seen} files");
     0
 }

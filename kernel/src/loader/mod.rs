@@ -125,7 +125,80 @@ fn requirements(image: &Image<'_>) -> Requirements {
 pub fn load(process: &Arc<Process>, bytes: &[u8], granted: CapSet) -> Result<LoadedImage, LoadError> {
     let image = Image::parse(bytes)?;
     image.verify_checksum()?;
-    let requirements = requirements(&image);
+    load_parsed(process, &image, granted, &mut |segment, vmo| {
+        vmo.write(segment.virt_addr, image.segment_data(segment)).map_err(|_| LoadError::Mapping)
+    })
+}
+
+/// Bytes moved per step when an image is copied out of a memory object.
+const CHUNK: usize = 64 * 1024;
+
+/// Load the NXF image held in the first `len` bytes of `source`.
+///
+/// Unlike [`load`], the file is never in one kernel buffer: the kernel heap
+/// hands out physically contiguous blocks, and an image the size of a
+/// compiler (`cc1` is about 30 MiB) is larger than any of them. Only the
+/// header and tables are read whole; the checksum is computed, and each
+/// segment copied, through a small buffer.
+pub fn load_from_vmo(process: &Arc<Process>, source: &Vmo, len: u64, granted: CapSet) -> Result<LoadedImage, LoadError> {
+    let mut header = [0u8; nxf::HEADER_SIZE];
+    if len < header.len() as u64 {
+        return Err(LoadError::Format(NxfError::TooShort));
+    }
+    source.read(0, &mut header).map_err(|_| LoadError::Mapping)?;
+    // SAFETY: `Header` is `repr(C)` plain-old-data of `HEADER_SIZE` bytes.
+    let parsed_header: nxf::Header = unsafe { (header.as_ptr() as *const nxf::Header).read_unaligned() };
+    let head_len = nxf::head_len(&parsed_header).min(len) as usize;
+    let mut head = Vec::new();
+    head.try_reserve_exact(head_len).map_err(|_| LoadError::NoMemory)?;
+    head.resize(head_len, 0);
+    source.read(0, &mut head).map_err(|_| LoadError::Mapping)?;
+    let image = Image::parse_head(&head, len)?;
+
+    let mut chunk = Vec::new();
+    chunk.try_reserve_exact(CHUNK).map_err(|_| LoadError::NoMemory)?;
+    chunk.resize(CHUNK, 0);
+    if image.header().checksum != 0 {
+        let [(start, field), (after, end)] = image.checksum_ranges();
+        let mut crc = nxf::crc32::Hasher::new();
+        for (range_start, range_end) in [(start, field), (after, end)] {
+            let mut at = range_start;
+            while at < range_end {
+                let n = ((range_end - at) as usize).min(CHUNK);
+                source.read(at, &mut chunk[..n]).map_err(|_| LoadError::Mapping)?;
+                crc.update(&chunk[..n]);
+                at += n as u64;
+            }
+            if range_end == field {
+                crc.update(&[0u8; 4]);
+            }
+        }
+        if crc.finish() != image.header().checksum {
+            return Err(LoadError::Format(NxfError::BadChecksum));
+        }
+    }
+
+    load_parsed(process, &image, granted, &mut |segment, vmo| {
+        let mut done = 0u64;
+        while done < segment.file_size {
+            let n = ((segment.file_size - done) as usize).min(CHUNK);
+            source.read(segment.file_offset + done, &mut chunk[..n]).map_err(|_| LoadError::Mapping)?;
+            vmo.write(segment.virt_addr + done, &chunk[..n]).map_err(|_| LoadError::Mapping)?;
+            done += n as u64;
+        }
+        Ok(())
+    })
+}
+
+/// The shared half of [`load`] and [`load_from_vmo`]: `copy` puts one
+/// segment's file contents into the image VMO at its virtual offset.
+fn load_parsed(
+    process: &Arc<Process>,
+    image: &Image<'_>,
+    granted: CapSet,
+    copy: &mut dyn FnMut(&nxf::Segment, &Arc<Vmo>) -> Result<(), LoadError>,
+) -> Result<LoadedImage, LoadError> {
+    let requirements = requirements(image);
 
     for class in requirements.required.iter() {
         if !granted.contains(class) {
@@ -147,9 +220,8 @@ pub fn load(process: &Arc<Process>, bytes: &[u8], granted: CapSet) -> Result<Loa
         if segment.kind == nxf::segment_kind::NOTE {
             continue;
         }
-        let data = image.segment_data(&segment);
-        if !data.is_empty() {
-            vmo.write(segment.virt_addr, data).map_err(|_| LoadError::Mapping)?;
+        if segment.kind != nxf::segment_kind::BSS && segment.file_size != 0 {
+            copy(&segment, &vmo)?;
         }
         // The tail between file_size and mem_size is already zero: VMO pages
         // are committed zero-filled.
@@ -158,7 +230,7 @@ pub fn load(process: &Arc<Process>, bytes: &[u8], granted: CapSet) -> Result<Loa
     // Relocate before mapping, while the image is still only a memory object
     // and nothing has an executable view of it.
     if header.flags & nxf::image_flags::PIE != 0 {
-        apply_relocations(&image, &vmo, base)?;
+        apply_relocations(image, &vmo, base)?;
     }
 
     // Map each segment with exactly the permissions it declared.

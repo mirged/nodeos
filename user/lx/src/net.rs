@@ -54,7 +54,7 @@ pub fn init(channel: Option<u32>) {
     *CHANNEL.lock() = channel.unwrap_or(0);
 }
 
-fn channel() -> u32 {
+pub(crate) fn channel() -> u32 {
     *CHANNEL.lock()
 }
 

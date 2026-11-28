@@ -32,7 +32,7 @@ boot_guest
 wait_for_mount 20
 
 # Doom is an ordinary disk program now: type its name at the shell.
-type_line "run /bin/doom.nxf"
+type_line "doom"
 wait_for_log "doom: sound is on" 90 || fail "Doom did not get a channel to the mixer"
 
 sleep "${PLAY_SECONDS}"

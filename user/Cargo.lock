@@ -124,6 +124,7 @@ name = "fs"
 version = "0.1.0"
 dependencies = [
  "libnode",
+ "nodefs",
  "nodeos-abi",
 ]
 
@@ -196,6 +197,10 @@ dependencies = [
  "libnode",
  "net",
 ]
+
+[[package]]
+name = "nodefs"
+version = "0.1.0"
 
 [[package]]
 name = "nodeos-abi"

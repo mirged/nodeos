@@ -283,7 +283,7 @@ fn df(console: &Channel, files: &Channel) {
 /// Drive one file through create, write, read back, append, list, stat and
 /// delete, checking each step.
 fn self_test(console: &Channel, files: &Channel) {
-    const PATH: &str = "/SHTEST.TXT";
+    const PATH: &str = "/tmp/fstest.txt";
     const FIRST: &str = "nodeos wrote this\n";
     const SECOND: &str = "and this\n";
 
@@ -304,7 +304,7 @@ fn self_test(console: &Channel, files: &Channel) {
 
     // Create and write.
     let node = create(files, PATH);
-    step(node.is_ok(), "create /SHTEST.TXT");
+    step(node.is_ok(), "create /tmp/fstest.txt");
     let Ok(node) = node else {
         return finish(console, failures);
     };
@@ -342,11 +342,11 @@ fn self_test(console: &Channel, files: &Channel) {
     );
     close(files, reopened.node);
 
-    // It should be in the root listing.
-    let listed = call(files, Message::new(proto::FS_LIST).with_payload(b"/"))
-        .map(|reply| find_name(&reply.payload, "SHTEST.TXT"))
+    // It should be in the /tmp listing.
+    let listed = call(files, Message::new(proto::FS_LIST).with_payload(b"/tmp"))
+        .map(|reply| find_name(&reply.payload, "fstest.txt"))
         .unwrap_or(false);
-    step(listed, "appears in the root listing");
+    step(listed, "appears in the /tmp listing");
 
     // And stat should agree about its length.
     let sized = call(
@@ -361,10 +361,10 @@ fn self_test(console: &Channel, files: &Channel) {
 
     // A directory, and a file inside it, to prove the tree is more than one
     // level deep.
-    let made = call(files, Message::new(proto::FS_MKDIR).with_payload(b"/SHDIR")).is_ok();
-    step(made, "mkdir /SHDIR");
-    let nested = create(files, "/SHDIR/INNER.TXT");
-    step(nested.is_ok(), "create /SHDIR/INNER.TXT");
+    let made = call(files, Message::new(proto::FS_MKDIR).with_payload(b"/tmp/fstest")).is_ok();
+    step(made, "mkdir /tmp/fstest");
+    let nested = create(files, "/tmp/fstest/inner.txt");
+    step(nested.is_ok(), "create /tmp/fstest/inner.txt");
     if let Ok(nested) = nested {
         let ok = write_at(files, nested.node, 0, b"nested\n") == Ok(7);
         step(ok, "write into the subdirectory");
@@ -376,7 +376,7 @@ fn self_test(console: &Channel, files: &Channel) {
     // recursive is worth having.
     let refused = call(
         files,
-        Message::new(proto::FS_UNLINK).with_payload(b"/SHDIR"),
+        Message::new(proto::FS_UNLINK).with_payload(b"/tmp/fstest"),
     )
     .is_err();
     step(refused, "rm refuses a non-empty directory");
@@ -384,18 +384,18 @@ fn self_test(console: &Channel, files: &Channel) {
     // Clean up everything except the file the host will check for.
     let removed = call(
         files,
-        Message::new(proto::FS_UNLINK).with_payload(b"/SHDIR/INNER.TXT"),
+        Message::new(proto::FS_UNLINK).with_payload(b"/tmp/fstest/inner.txt"),
     )
     .is_ok()
         && call(
             files,
-            Message::new(proto::FS_UNLINK).with_payload(b"/SHDIR"),
+            Message::new(proto::FS_UNLINK).with_payload(b"/tmp/fstest"),
         )
         .is_ok();
     step(removed, "remove the subdirectory");
     let gone = call(
         files,
-        Message::new(proto::FS_OPEN).with_payload(b"/SHDIR/INNER.TXT"),
+        Message::new(proto::FS_OPEN).with_payload(b"/tmp/fstest/inner.txt"),
     )
     .is_err();
     step(gone, "the removed file is gone");

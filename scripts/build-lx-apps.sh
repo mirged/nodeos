@@ -3,6 +3,7 @@
 # each as an NXF in build/lx/:
 #
 #   hello.nxf   user/lx/tests/hello.c: stdio, malloc, floats, errno
+#   spawn.nxf   user/lx/tests/spawn.c: posix_spawn, waitpid, pipes
 #   lua.nxf     Lua 5.4.7, cloned from github.com/lua/lua and built unmodified
 #
 #   scripts/build-lx-apps.sh <nxfpack>
@@ -38,12 +39,15 @@ check_no_raw_syscalls() {
 pack() {
     check_no_raw_syscalls "$out/$1"
     "$nxfpack" "$out/$1" -o "$out/$1.nxf" --name "$1" \
-        --cap CHANNEL --cap MEMORY --cap CLOCK --cap FILE_READ --cap FILE_WRITE --cap FILE_CREATE \
+        --cap PROCESS --cap LOAD --cap CHANNEL --cap MEMORY --cap CLOCK --cap FILE_READ --cap FILE_WRITE --cap FILE_CREATE \
         --stack 1M --heap 2M --max-memory 256M
 }
 
 "$cc" -O2 -Wall -o "$out/hello" "$root/user/lx/tests/hello.c"
 pack hello
+
+"$cc" -O2 -Wall -o "$out/spawn" "$root/user/lx/tests/spawn.c"
+pack spawn
 
 if [ ! -f "$lua_src/onelua.c" ]; then
     rm -rf "$lua_src"

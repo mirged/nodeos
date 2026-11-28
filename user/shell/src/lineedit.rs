@@ -28,6 +28,7 @@ pub fn read_line(
     console: &Channel,
     files: Option<&Channel>,
     cwd: &str,
+    path: &str,
     history: &mut Vec<String>,
 ) -> String {
     prompt(console, cwd);
@@ -207,6 +208,7 @@ pub fn read_line(
                     console,
                     files,
                     cwd,
+                    path,
                     col0,
                     &mut row0,
                     cols,
@@ -297,6 +299,7 @@ fn complete(
     console: &Channel,
     files: Option<&Channel>,
     cwd: &str,
+    path: &str,
     col0: u32,
     row0: &mut u32,
     cols: u32,
@@ -313,22 +316,15 @@ fn complete(
 
     let candidates: Vec<String> = if start == 0 {
         let mut names: Vec<String> = COMMANDS.iter().map(|name| String::from(*name)).collect();
+        // Every command along PATH. The boot set lives in /system/boot,
+        // not on PATH, so services never show up as commands.
         if let Some(files) = files {
-            names.extend(
-                list_names(files, "/", "/bin/")
-                    .into_iter()
-                    .filter_map(|name| {
-                        let name = name.to_ascii_lowercase();
-                        name.strip_suffix(".nxf")
-                            .filter(|name| {
-                                !matches!(
-                                    *name,
-                                    "init" | "display" | "console" | "fs" | "audio" | "shell"
-                                )
-                            })
-                            .map(String::from)
-                    }),
-            );
+            for dir in path.split(':').filter(|dir| !dir.is_empty()) {
+                let dir = alloc::format!("{}/", dir.trim_end_matches('/'));
+                names.extend(list_names(files, "/", &dir).into_iter().filter_map(|name| {
+                    name.to_ascii_lowercase().strip_suffix(".nxf").map(String::from)
+                }));
+            }
         }
         names.sort();
         names.dedup();

@@ -48,7 +48,7 @@ spill, a very long way from the cause.
 ## Prerequisites
 
 ```sh
-sudo apt-get install -y qemu-system-x86 grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools
+sudo apt-get install -y qemu-system-x86 grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools  # mtools only for DISK_FORMAT=fat
 rustup toolchain install stable
 ```
 

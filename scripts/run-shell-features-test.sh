@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot NodeOS and check the shell's variables, chaining, redirection and file
 # commands. Every check writes its result into a file with `>` or `>>`, and
-# the host reads the disk back with mtools afterwards, so the test reads what
+# the host reads the disk back (scripts/disk) afterwards, so the test reads what
 # the shell actually did rather than what it drew on the screen.
 set -uo pipefail
 
@@ -39,49 +39,49 @@ for (( waited = 0; waited < 160; waited++ )); do
 done
 plain_log | grep -q "shell: ready" || { echo "run-shell-features-test: FAIL -- no shell" >&2; exit 1; }
 
-run 'NAME=world; echo hello $NAME "${NAME}s" > /SF1.TXT'
-run 'false || echo or-ran >> /SF1.TXT; true && echo and-ran >> /SF1.TXT'
-run 'true || echo skipped >> /SF1.TXT; false && echo skipped >> /SF1.TXT'
-run 'nosuchprogram; echo status $? >> /SF1.TXT'
-run 'ls -l /tests > /SF2.TXT; wc /SF1.TXT > /SF3.TXT; head -n 2 /SF1.TXT > /SF4.TXT; tail -n 1 /SF1.TXT >> /SF4.TXT'
-run 'mkdir /SFD; cp /SF1.TXT /SFD/A.TXT; mv /SFD/A.TXT /SFD/B.TXT; find / b.txt > /SF5.TXT'
-run 'mkdir /SFD/SUB; write /SFD/SUB/C.TXT x; rmdir /SFD/SUB; rm -r /SFD; echo removed >> /SF5.TXT'
-run 'export GREETING=hi; env > /SF6.TXT; tree > /SF7.TXT'
-run 'cd /tests; pwd > /SF8.TXT; cp /bin/tree.nxf /tests/walk.nxf && walk >> /SF8.TXT; rm /tests/walk.nxf; cd /'
+run 'NAME=world; echo hello $NAME "${NAME}s" > /tmp/sf1.txt'
+run 'false || echo or-ran >> /tmp/sf1.txt; true && echo and-ran >> /tmp/sf1.txt'
+run 'true || echo skipped >> /tmp/sf1.txt; false && echo skipped >> /tmp/sf1.txt'
+run 'nosuchprogram; echo status $? >> /tmp/sf1.txt'
+run 'ls -l /home/examples > /tmp/sf2.txt; wc /tmp/sf1.txt > /tmp/sf3.txt; head -n 2 /tmp/sf1.txt > /tmp/sf4.txt; tail -n 1 /tmp/sf1.txt >> /tmp/sf4.txt'
+run 'mkdir /tmp/sfd; cp /tmp/sf1.txt /tmp/sfd/a.txt; mv /tmp/sfd/a.txt /tmp/sfd/b.txt; find /tmp b.txt > /tmp/sf5.txt'
+run 'mkdir /tmp/sfd/sub; write /tmp/sfd/sub/c.txt x; rmdir /tmp/sfd/sub; rm -r /tmp/sfd; echo removed >> /tmp/sf5.txt'
+run 'export GREETING=hi; env > /tmp/sf6.txt; tree > /tmp/sf7.txt'
+run 'cd /tmp; pwd > /tmp/sf8.txt; cp /system/commands/tree.nxf /tmp/walk.nxf && walk >> /tmp/sf8.txt; rm /tmp/walk.nxf; cd'
 
 monitor "screendump ${ROOT}/build/shell-features.ppm"
 shutdown_guest
 
 check() {
     local name="$1" file="$2" expected="$3" actual
-    actual="$(mtype -i "${DISK}" "::/${file}" 2>/dev/null)"
+    actual="$("${ROOT}/scripts/disk" cat "${DISK}" "/tmp/${file}" 2>/dev/null)"
     if [[ "${actual}" == *"${expected}"* ]]; then
         echo "run-shell-features-test: OK   ${name}"
     else
-        echo "run-shell-features-test: FAIL -- ${name}: /${file} lacks '${expected}'" >&2
+        echo "run-shell-features-test: FAIL -- ${name}: /tmp/${file} lacks '${expected}'" >&2
         printf '%s\n' "${actual}" | head -10 >&2
         fail=1
     fi
 }
-check "variables expand, unsplit" SF1.TXT "hello world worlds"
-check "|| runs after failure" SF1.TXT "or-ran"
-check "&& runs after success" SF1.TXT "and-ran"
-check "exit status of a missing program" SF1.TXT "status 127"
-check "ls -l lists exact sizes" SF2.TXT "HELLO.C"
-check "wc counts lines, words, bytes" SF3.TXT "/SF1.TXT"
-check "head and tail" SF4.TXT "hello world worlds"
-check "mv and find" SF5.TXT "/SFD/B.TXT"
-check "rmdir and rm -r" SF5.TXT "removed"
-check "export passes variables" SF6.TXT "GREETING=hi"
-check "a program's output redirected" SF7.TXT "tree: /"
-check "programs start in the shell's directory" SF8.TXT "/tests"
-check "a program resolved and run by name in the directory" SF8.TXT "tree: /"
-if [[ "$(mtype -i "${DISK}" ::/SF1.TXT)" == *skipped* ]]; then
+check "variables expand, unsplit" sf1.txt "hello world worlds"
+check "|| runs after failure" sf1.txt "or-ran"
+check "&& runs after success" sf1.txt "and-ran"
+check "exit status of a missing program" sf1.txt "status 127"
+check "ls -l lists exact sizes" sf2.txt "hello.c"
+check "wc counts lines, words, bytes" sf3.txt "/tmp/sf1.txt"
+check "head and tail" sf4.txt "hello world worlds"
+check "mv and find" sf5.txt "/tmp/sfd/b.txt"
+check "rmdir and rm -r" sf5.txt "removed"
+check "export passes variables" sf6.txt "GREETING=hi"
+check "a program's output redirected" sf7.txt "tree: /"
+check "programs start in the shell's directory" sf8.txt "/tmp"
+check "a program resolved and run by name in the directory" sf8.txt "tree: /"
+if [[ "$("${ROOT}/scripts/disk" cat "${DISK}" /tmp/sf1.txt)" == *skipped* ]]; then
     echo "run-shell-features-test: FAIL -- a command after && or || ran when it should not" >&2
     fail=1
 fi
-if mdir -i "${DISK}" ::/SFD >/dev/null 2>&1; then
-    echo "run-shell-features-test: FAIL -- rm -r left /SFD behind" >&2
+if "${ROOT}/scripts/disk" exists "${DISK}" /tmp/sfd; then
+    echo "run-shell-features-test: FAIL -- rm -r left /tmp/sfd behind" >&2
     fail=1
 fi
 if plain_log | grep -q "kernel panic\|fatal exception"; then

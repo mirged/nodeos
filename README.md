@@ -49,24 +49,27 @@ and the whole thing runs in QEMU today.
 | Linux programs: musl over an in-process Linux personality (`docs/MUSL.md`) | working: Lua 5.4 |
 | Networking: e1000, ARP/IPv4/TCP/UDP, DHCP, socket service (`docs/NET.md`) | working |
 | Linux sockets and name resolution through liblx | working: curl 8.11, kirc 1.2 |
+| GCC 14.2 and binutils 2.43 running on NodeOS (`docs/GCC.md`) | working: C |
+| NodeFS: copy-on-write, checksummed, crash-consistent disk (`docs/FILESYSTEM.md`) | working; FAT still mounts |
 | Userspace services (ramfs, devmgr) | in progress |
 
 ## Quick start
 
 ```sh
 # Prerequisites: Rust (stable), QEMU, GRUB + xorriso for the ISO.
-sudo apt-get install -y qemu-system-x86 grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools
+sudo apt-get install -y qemu-system-x86 grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools  # mtools only for DISK_FORMAT=fat
 
 make      # build everything: kernel, userspace, ISO and disk
 make run  # boot the full-screen shell in QEMU
 ```
 
 At the shell, `doom` plays Doom and `video` opens the video player: a list of
-the `.BAP` videos in `/VIDEOS`, full-screen playback with sound, seeking,
+the `.bap` videos in `/home/videos`, full-screen playback with sound, seeking,
 volume, repeat and colour themes (`H` while playing lists the keys). The disk
 ships with a homebrew demo generated at build time; add your own with
-`user/video/tools/encode.sh` (see `videos/README.md`). `/bin` also holds `sysinfo`,
-`tree` and `bench`. Every other target is a debug or CI check; `make help`
+`user/video/tools/encode.sh` (see `videos/README.md`). Other commands include
+`sysinfo`, `tree` and `bench`, and the disk's layout is in
+[`docs/LAYOUT.md`](docs/LAYOUT.md). Every other target is a debug or CI check; `make help`
 lists them all.
 
 ```sh
@@ -78,6 +81,7 @@ make test-edit    # edit and save a file
 make test-lua     # build Lua 5.4 against musl and run it
 make test-net     # DHCP, a TCP fetch and a DNS lookup through the stack
 make test-curl    # build curl and fetch from the host and the internet
+make test-gcc     # build GCC for NodeOS, then compile and run C programs with it
 make test-kirc    # build kirc and talk to an IRC server on the host
 make test-audio   # check sound using QEMU's wav backend
 make test-video   # play the demo video and check the picture and the sound
@@ -112,21 +116,21 @@ and inset margins. Prompts, headings and errors use restrained, high-contrast
 colours. Use `font large` for larger text, `font small` for a denser view, or
 `font normal` to restore the default; earlier output remains in scrollback.
 
-The prompt shows the working directory. Programs resolve in `/bin`, then in
-the working directory, so type `sysinfo`, `tree`, `bench`, `edit /NOTES.TXT`,
-`cc /tests/hello.c` or `doom`. `run /bin/<name>.nxf [args...]` still accepts
-explicit paths. Programs start in the shell's working directory.
+The shell starts in `/home`, your directory (docs/LAYOUT.md), and the prompt
+shows where you are. Commands resolve along `PATH` (`/system/commands`), then
+in the working directory, so type `sysinfo`, `tree`, `bench`, `edit notes.txt`,
+`cc examples/hello.c` or `doom`. `run <path> [args...]` accepts explicit paths.
+Programs start in the shell's working directory.
 
 ```text
-/> help syntax
-/> write /NOTES.TXT "first line\nsecond line\n"
-/> cp /NOTES.TXT /BACKUP.TXT; grep "second line" /BACKUP.TXT
-/> cd /docs; more NODEOS.MD
-/docs> cd -
-/> source /TESTS/SETUP.NSH
-/> NAME=world; echo "hello $NAME" > /HELLO.TXT
-/> ls -l /bin > /LIST.TXT && wc /LIST.TXT || echo "no listing"
-/> export GREETING=hi; grep hello /HELLO.TXT
+/home> help syntax
+/home> write notes.txt "first line\nsecond line\n"
+/home> cp notes.txt backup.txt; grep "second line" backup.txt
+/home> cd /system/docs; more layout.md
+/system/docs> cd -
+/home> NAME=world; echo "hello $NAME" > hello.txt
+/home> ls -l /system/commands > list.txt && wc list.txt || echo "no listing"
+/home> export GREETING=hi; grep hello hello.txt
 ```
 
 Single and double quotes preserve spaces and empty arguments. Backslash escapes
@@ -181,7 +185,7 @@ Typing or new output returns scrollback to the live terminal. See
 ## Doom
 
 Put a Doom IWAD at `DOOM.WAD` in the repository root before `make` (or pass
-`DOOM_WAD=/path/to/doom1.wad`); `make` packages it as `/DOOM.WAD` on the disk.
+`DOOM_WAD=/path/to/doom1.wad`); `make` packages it as `/system/packages/doom/doom.wad` on the disk.
 Shareware `doom1.wad` works, so does a full `doom.wad`. Then:
 
 ```sh
@@ -203,7 +207,7 @@ which design choices made the port easy and which made it hard. That is
 
 The shell is an ordinary console client, but it reads raw keys now, so it has
 history (Up/Down), cursor movement, Tab completion of commands and file names,
-and Ctrl+C to abandon a line. It launches programs with `run /bin/<name>.nxf
+and Ctrl+C to abandon a line. It launches programs by name along `PATH`, or with `run <path>
 [args...]`, handing each child the same session -- console, filesystem,
 display, audio and network channels -- and its command line.
 
@@ -217,7 +221,7 @@ display, audio and network channels -- and its command line.
   Ctrl+O, Ctrl+N), undo and redo, Shift-selection with cut, copy and paste,
   find and replace, go to line, comment toggling, auto-indent and closing
   brackets. F1 lists the keys. `make test-edit` types into it and reads the
-  saved file back with mtools; `make test-editor` tests its buffer and
+  saved file back on the host; `make test-editor` tests its buffer and
   highlighting on the host.
 * `doom` -- see above.
 * `cc` -- a small C compiler. It reads a `.c` file from the disk, compiles it to
@@ -237,8 +241,8 @@ display, audio and network channels -- and its command line.
   from the console.
 
 ```
-/> run /bin/edit.nxf /notes.txt
-/> run /bin/cc.nxf /tests/hello.c
+/home> edit notes.txt
+/home> cc examples/hello.c
 hello, world
 sum 1..10 = 55
 ...
@@ -251,7 +255,7 @@ NodeOS. `make lx-apps` fetches musl 1.2.6 and Lua 5.4.7 (from
 github.com/lua/lua), builds both, and the next `make` puts them on the disk:
 
 ```
-nodeos> lua /tests/hello.lua
+/home> lua examples/hello.lua
 hello from Lua 5.4 on NodeOS
 fib(20) = 6765
 ...

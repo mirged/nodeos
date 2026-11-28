@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["kernel", "abi"]
-exclude = ["tools", "user", "tests"]
+exclude = ["tools", "user", "tests", "nodefs"]
 
 [profile.dev]
 panic = "abort"

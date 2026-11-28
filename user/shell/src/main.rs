@@ -79,13 +79,13 @@ fn run(mut env: Env) -> i32 {
         display: env.take_extra(0).map(Channel::from_handle),
         audio: env.take_extra(0).map(Channel::from_handle),
         network: env.take_extra(0).map(Channel::from_handle),
-        cwd: String::from("/"),
-        previous: String::from("/"),
+        cwd: String::from(HOME),
+        previous: String::from(HOME),
         history: Vec::new(),
         vars: Vec::new(),
         status: 0,
     };
-    for (name, value) in [("PATH", "/bin"), ("HOME", "/"), ("PWD", "/"), ("TERM", "nodeos"), ("SHELL", "/bin/shell.nxf")] {
+    for (name, value) in [("PATH", COMMANDS), ("HOME", HOME), ("PWD", HOME), ("TERM", "nodeos"), ("SHELL", "/system/boot/shell.nxf")] {
         session.set_var(name, value, true);
     }
     write_text(
@@ -94,10 +94,12 @@ fn run(mut env: Env) -> i32 {
     );
     println!("shell: ready (fullscreen)");
     loop {
+        let path = String::from(session.var("PATH").unwrap_or(COMMANDS));
         let line = lineedit::read_line(
             &session.console,
             session.files.as_ref(),
             &session.cwd,
+            &path,
             &mut session.history,
         );
         execute(&mut session, &line, 0);
@@ -387,17 +389,7 @@ fn run_pipeline_stage(
         fail(&s.console, "no filesystem connected\n");
         return (1, Vec::new());
     };
-    let suffix = if program.to_ascii_lowercase().ends_with(".nxf") { "" } else { ".nxf" };
-    let path = if program.contains('/') {
-        files::resolve(&s.cwd, program)
-    } else {
-        let candidates = [
-            format!("/bin/{program}{suffix}"),
-            files::resolve(&s.cwd, &format!("{program}{suffix}")),
-            files::resolve(&s.cwd, program),
-        ];
-        candidates.iter().find(|path| files::exists(fs, path)).cloned().unwrap_or(candidates[0].clone())
-    };
+    let path = command_path(s.var("PATH").unwrap_or(COMMANDS), &s.cwd, fs, program);
     let mut environment = s.environment();
     for (key, value) in &assignments {
         environment.retain(|entry| entry.split_once('=').map(|(k, _)| k) != Some(key.as_str()));
@@ -539,6 +531,30 @@ fn is_builtin(name: &str) -> bool {
     BUILTINS.contains(&name)
 }
 
+/// Where commands live (docs/LAYOUT.md): the default PATH.
+const COMMANDS: &str = "/system/commands";
+/// Where the person's files live, and where the shell starts.
+const HOME: &str = "/home";
+
+/// The file a command name runs: a path as given, or the first
+/// `<dir>/<name>.nxf` along PATH, then the working directory -- so a
+/// program just compiled here runs by name. The `.nxf` is optional.
+fn command_path(path: &str, cwd: &str, files: &Channel, program: &str) -> String {
+    if program.contains('/') {
+        return files::resolve(cwd, program);
+    }
+    let suffix = if program.to_ascii_lowercase().ends_with(".nxf") { "" } else { ".nxf" };
+    let mut candidates: Vec<String> = path
+        .split(':')
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| format!("{}/{program}{suffix}", dir.trim_end_matches('/')))
+        .collect();
+    candidates.push(files::resolve(cwd, &format!("{program}{suffix}")));
+    candidates.push(files::resolve(cwd, program));
+    let found = candidates.iter().find(|candidate| files::exists(files, candidate)).cloned();
+    found.unwrap_or_else(|| candidates.swap_remove(0))
+}
+
 /// Start a program, wait for it and return its exit status.
 fn run_program(
     s: &mut Session,
@@ -560,20 +576,7 @@ fn run_program(
         fail(&s.console, "no filesystem connected\n");
         return 1;
     };
-    let suffix = if program.to_ascii_lowercase().ends_with(".nxf") { "" } else { ".nxf" };
-    let path = if program.contains('/') {
-        files::resolve(&s.cwd, program)
-    } else {
-        // /bin first, as at any shell; then the working directory, so a
-        // program just compiled here runs by name.
-        let candidates = [
-            format!("/bin/{program}{suffix}"),
-            files::resolve(&s.cwd, &format!("{program}{suffix}")),
-            files::resolve(&s.cwd, program),
-        ];
-        let found = candidates.iter().find(|path| files::exists(files, path)).cloned();
-        found.unwrap_or_else(|| candidates[0].clone())
-    };
+    let path = command_path(s.var("PATH").unwrap_or(COMMANDS), &s.cwd, files, program);
     let mut environment = s.environment();
     for (key, value) in assignments {
         environment.retain(|entry| entry.split_once('=').map(|(k, _)| k) != Some(key.as_str()));
@@ -673,7 +676,8 @@ fn command(s: &mut Session, args: &[String], depth: usize) {
         "pwd" => write_text(&s.console, &format!("{}\n", s.cwd)),
         "cd" => {
             let old = s.cwd.clone();
-            let target = tail.first().map(String::as_str).unwrap_or("/");
+            let home = String::from(s.var("HOME").unwrap_or(HOME));
+            let target = tail.first().map(String::as_str).unwrap_or(&home);
             let target = if target == "-" {
                 s.previous.as_str()
             } else {
@@ -843,11 +847,11 @@ fn show_error(console: &Channel, context: &str, error: libnode::Error) {
 }
 fn help(console: &Channel, topic: &str) {
     let text=match topic{
-        ""=>"\x1b[1mShell commands\x1b[0m\n\n\x1b[36mNavigate & read\x1b[0m\n  pwd, cd, ls       Find your way around\n  cat, more, grep   Read, page through and search files\n\n\x1b[36mWork with files\x1b[0m\n  write, append     Write text to disk\n  cp, mv, touch     Copy, move or create files\n  mkdir, rm, rmdir  Create folders or remove entries\n  head, tail, wc    Start, end and size of a file\n  find, stat, df    Search the tree; file and disk information\n\n\x1b[36mYour session\x1b[0m\n  history, clear    Recall commands or clear the screen\n  font large        Make text larger (small/normal/large)\n  source, run       Run a command file or an application\n  export, env, set  Variables passed to programs\n\n\x1b[2mTry: ls /bin   or   help cp\nMore help: keys, files, syntax, apps\x1b[0m\n",
+        ""=>"\x1b[1mShell commands\x1b[0m\n\n\x1b[36mNavigate & read\x1b[0m\n  pwd, cd, ls       Find your way around\n  cat, more, grep   Read, page through and search files\n\n\x1b[36mWork with files\x1b[0m\n  write, append     Write text to disk\n  cp, mv, touch     Copy, move or create files\n  mkdir, rm, rmdir  Create folders or remove entries\n  head, tail, wc    Start, end and size of a file\n  find, stat, df    Search the tree; file and disk information\n\n\x1b[36mYour session\x1b[0m\n  history, clear    Recall commands or clear the screen\n  font large        Make text larger (small/normal/large)\n  source, run       Run a command file or an application\n  export, env, set  Variables passed to programs\n\n\x1b[2mTry: ls /system/commands   or   help cp\nMore help: keys, files, syntax, apps\x1b[0m\n",
         "keys"=>"\x1b[1mKeyboard shortcuts\x1b[0m\n\n  Left / Right          Move the cursor\n  Ctrl+Left / Right     Move by word\n  Home / End            Start / end of line\n  Up / Down             Command history\n  Delete / Ctrl+D       Delete the next character\n  Ctrl+U / K / W        Erase left / right / previous word\n  Ctrl+C / L            Cancel the line / clear the screen\n  Tab                   Complete a command or path\n  Tab twice             Show matching completions\n  Shift+PgUp / PgDn     Browse scrollback\n  Meta+Q                Close a full-screen app\n  Meta / Scroll Lock    Switch full-screen sessions\n",
         "files"=>"\x1b[1mFiles\x1b[0m\n\n  ls [dir]                   List directory contents\n  more <file>                Read a page at a time (Space/Enter/q)\n  grep <text> <file>          Find matching lines\n  cp [-f] <source> <dest>     Copy; -f allows replacement\n  write <file> <text>        Replace file contents\n  append <file> <text>       Add text to a file\n  touch <file>               Create a file if missing\n  mkdir <dir> / rm <path>    Create a folder / remove an entry\n  stat <path> / df          Inspect a file / disk usage\n  ls -l [dir]                Exact sizes, one entry per line\n  mv [-f] <source> <dest>     Move a file (copy, then delete)\n  head/tail [-n N] <file>     First / last lines (10 by default)\n  wc <file>...               Lines, words and bytes\n  find [dir] [text]          Paths below dir whose name contains text\n  rmdir <dir> / rm -r <path> Remove an empty folder / a whole tree\n\nPaths can be relative. Use .. for the parent folder.\nNew FAT filenames use 8.3 names, such as NOTES.TXT.\n",
-        "syntax"=>"\x1b[1mQuotes and command files\x1b[0m\n\nSingle/double quotes keep spaces in an argument.\nInside double quotes, \\n starts a new line and \\t adds a tab.\nSemicolons or newlines separate commands; # starts a comment.\nsource <file> reads UTF-8 commands (64 KiB, 8 nested files).\n\n\x1b[36mVariables\x1b[0m\n  NAME=value sets a variable; $NAME or ${NAME} uses it.\n  export NAME passes it to programs; NAME=value prog sets it for one.\n  $? is the last exit status; env and set list variables.\n\n        \x1b[36mChaining, pipes and redirection\x1b[0m\n  a && b runs b if a succeeded; a || b if it failed.\n  a | b passes a's output to b; pipelines support cat, grep, head, tail and wc.\n  cmd > file replaces file with the output, >> appends to it.\n  prog < file gives a program its input lines from file.\n\n\x1b[36mExamples\x1b[0m\n  write /NOTES.TXT \"one\\ntwo\\n\"\n  cp /NOTES.TXT /BACKUP.TXT; grep two /BACKUP.TXT\n  echo \"hello world\" | grep world | wc\n  cd /docs; more NODEOS.MD\n  ls -l /bin > /LIST.TXT && wc /LIST.TXT\n  cc /tests/hello.c\n",
-        "apps"=>"\x1b[1mApplications\x1b[0m\n\n  sysinfo             System report\n  tree                Directory tree\n  bench               Memory / scheduler benchmark\n  edit /NOTES.TXT     Text editor (Ctrl+S saves, Ctrl+Q exits)\n  cc /tests/hello.c   Compile and run C\n  doom                Play Doom, if an IWAD is installed\n  video [file...]     Video player for .BAP files (H for keys)\n\nPrograms run by name from /bin. The shell waits for them.\nMeta+Q closes the foreground full-screen application.\n",
+        "syntax"=>"\x1b[1mQuotes and command files\x1b[0m\n\nSingle/double quotes keep spaces in an argument.\nInside double quotes, \\n starts a new line and \\t adds a tab.\nSemicolons or newlines separate commands; # starts a comment.\nsource <file> reads UTF-8 commands (64 KiB, 8 nested files).\n\n\x1b[36mVariables\x1b[0m\n  NAME=value sets a variable; $NAME or ${NAME} uses it.\n  export NAME passes it to programs; NAME=value prog sets it for one.\n  $? is the last exit status; env and set list variables.\n\n        \x1b[36mChaining, pipes and redirection\x1b[0m\n  a && b runs b if a succeeded; a || b if it failed.\n  a | b passes a's output to b; pipelines support cat, grep, head, tail and wc.\n  cmd > file replaces file with the output, >> appends to it.\n  prog < file gives a program its input lines from file.\n\n\x1b[36mExamples\x1b[0m\n  write notes.txt \"one\\ntwo\\n\"\n  cp notes.txt backup.txt; grep two backup.txt\n  echo \"hello world\" | grep world | wc\n  cd /system/docs; more layout.md\n  ls -l /system/commands > list.txt && wc list.txt\n  cc examples/hello.c\n",
+        "apps"=>"\x1b[1mApplications\x1b[0m\n\n  sysinfo             System report\n  tree                Directory tree\n  bench               Memory / scheduler benchmark\n  edit notes.txt      Text editor (Ctrl+S saves, Ctrl+Q exits)\n  cc examples/hello.c Compile and run C\n  doom                Play Doom, if an IWAD is installed\n  video [file...]     Video player for .BAP files (H for keys)\n\nPrograms run by name from PATH (/system/commands). The shell waits for them.\nYour files are in /home, where the shell starts; see /system/docs/layout.md.\nMeta+Q closes the foreground full-screen application.\n",
         _=>{
             if let Some(usage)=usage(topic){write_text(console,&format!("\x1b[1m{topic}\x1b[0m\n\n  {usage}\n\n"));
                 let detail=match topic{"cp"=>"Copies file contents. An existing destination is protected unless -f is used.\nExample: cp /NOTES.TXT /BACKUP.TXT\n","grep"=>"Searches literal text and prints matching lines with their line numbers.\nExample: grep \"hello world\" /NOTES.TXT\n","font"=>"Changes text size while retaining output in scrollback.\nExample: font large\n","write"|"append"=>"Quote text containing spaces or newlines.\nExample: write /NOTES.TXT \"hello\\n\"\n","cd"=>"With no argument, returns to /. Use cd - to return to the previous folder.\n","more"=>"Space moves a page, Enter moves one line, q exits.\n",_=>"See help files, help syntax or help keys for examples.\n"};write_text(console,detail);return;

@@ -104,7 +104,7 @@ fn draw(screen: &mut Screen, entries: &[Entry], selected: usize, scroll: &mut us
         let lines = [
             ("No videos found.", TEXT),
             ("", TEXT),
-            ("Put .BAP files in /VIDEOS on the disk: on the host, drop them in", MUTED),
+            ("Put .bap files in /home/videos: on the host, drop them in", MUTED),
             ("videos/ and run `make`. Convert any video with", MUTED),
             ("user/video/tools/encode.sh. R rescans.", MUTED),
         ];

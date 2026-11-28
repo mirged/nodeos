@@ -286,12 +286,16 @@ Honesty about the boundary is part of the design document.
   the loader refuses them rather than writing a plausible wrong address.
 * **Signatures.** The format has a signature record and the loader has the hook;
   CRC-32 integrity checking is implemented, Ed25519 verification is not.
-* **Persistent storage.** The design is written down below; only the RAM
-  filesystem service is implemented.
+* **Persistent storage.** NodeFS, the copy-on-write design below, is
+  implemented and is what the disk holds (docs/FILESYSTEM.md). Snapshots
+  and a separate block-device process are not done yet.
 * **Timers as objects.** `Timer` is in the object enum; `wait` with a deadline
   currently polls at scheduler granularity rather than arming a timer.
 
 ### The persistent filesystem, as designed
+
+*Implemented as NodeFS; docs/FILESYSTEM.md describes what was built and
+where it departs from this (no journal, allocation derived at mount).*
 
 A copy-on-write, journalled object store, intended to live behind the same VFS
 protocol the RAM filesystem already speaks:

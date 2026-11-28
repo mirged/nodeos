@@ -26,7 +26,7 @@ fail() {
 shot() { monitor "screendump ${ROOT}/build/video-$1.ppm"; sleep 0.5; }
 
 require_files "${ISO}" "${DISK}"
-mdir -i "${DISK}" ::/VIDEOS/DEMO.BAP >/dev/null 2>&1 || fail "the disk has no /VIDEOS/DEMO.BAP; run 'make'"
+"${ROOT}/scripts/disk" exists "${DISK}" /home/videos/demo.bap || fail "the disk has no /home/videos/demo.bap; run 'make'"
 rm -f "${WAV}" "${ROOT}"/build/video-*.ppm
 boot_guest
 wait_for_mount 20
@@ -38,11 +38,11 @@ plain_log | grep -q "video: 0 video(s)" && fail "the list found no videos"
 sleep 1
 shot list
 monitor "sendkey esc"
-wait_for_log "shell: completed /bin/video" 10 || fail "Esc did not leave the list"
+wait_for_log "shell: completed /system/commands/video" 10 || fail "Esc did not leave the list"
 
 # The demo, from the command line. Its metaballs run from 12 s to 24 s.
-type_line "video /VIDEOS/DEMO.BAP"
-wait_for_log "video: playing /VIDEOS/DEMO.BAP" 60 || fail "the demo did not start"
+type_line "video /home/videos/demo.bap"
+wait_for_log "video: playing /home/videos/demo.bap" 60 || fail "the demo did not start"
 plain_log | grep -q "video: sound is on" || fail "no channel to the mixer"
 sleep 14
 monitor "sendkey i"; sleep 0.5
@@ -52,12 +52,12 @@ monitor "sendkey spc"; sleep 0.5; monitor "sendkey h"; sleep 0.5
 shot help
 monitor "sendkey esc"; sleep 0.3; monitor "sendkey spc"; sleep 2
 monitor "sendkey esc"
-wait_for_log "video: DEMO.BAP stopped (Back)" 10 || fail "Esc did not stop the video"
-wait_for_log "shell: completed /bin/video" 10 || fail "the shell did not get its prompt back"
+wait_for_log "video: demo.bap stopped (Back)" 10 || fail "Esc did not stop the video"
+wait_for_log "shell: completed /system/commands/video" 10 || fail "the shell did not get its prompt back"
 sleep 1
 shutdown_guest
 
-plain_log | grep -o "video: DEMO.BAP stopped.*"
+plain_log | grep -o "video: demo.bap stopped.*"
 
 python3 - "${WAV}" "${ROOT}/build/video-playing.ppm" <<'PY'
 import array, sys, wave

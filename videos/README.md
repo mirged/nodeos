@@ -1,6 +1,6 @@
 # videos/
 
-Drop `.BAP` files here and `make` copies them to `/VIDEOS` on the NodeOS disk,
+Drop `.BAP` files here and `make` copies them to `/home/videos` on the NodeOS disk (with lower-case names),
 next to the homebrew demo it generates. Everything in this directory except
 this file is ignored by git: videos stay on your machine.
 
@@ -12,4 +12,4 @@ user/video/tools/encode.sh --dither --start 1:00 --length 30 film.mkv videos/FIL
 ```
 
 Keep names to FAT's 8.3 form (`CLIP.BAP`). `encode.sh --help` lists the options.
-At the NodeOS shell, `video` opens the list; `video /VIDEOS/CLIP.BAP` plays one.
+At the NodeOS shell, `video` opens the list; `video /home/videos/clip.bap` plays one.
