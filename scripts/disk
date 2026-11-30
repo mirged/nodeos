@@ -1,0 +1,76 @@
+#!/bin/sh
+# Read and write a NodeOS disk image from the host, whatever is on it:
+# NodeFS (what `make disk` builds) through tools/nodefs, or FAT through mtools.
+#
+#   scripts/disk put   IMAGE SOURCE... DEST   copy files (or trees) in; replaces
+#   scripts/disk get   IMAGE PATH HOST_PATH   copy one file out
+#   scripts/disk cat   IMAGE PATH             a file, on stdout
+#   scripts/disk ls    IMAGE [PATH]           a listing
+#   scripts/disk exists IMAGE PATH            exit status only
+#   scripts/disk mkdir IMAGE PATH...          directories, with parents
+#   scripts/disk rm    IMAGE PATH...          remove files, if they exist
+#   scripts/disk format IMAGE                 prints "nodefs" or "fat"
+#
+# Paths are absolute paths on the image (/bin/cc.nxf). Both filesystems
+# ignore case in names, so /TESTS/HELLO.C and /tests/hello.c are one file.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+nodefs=${NODEFS:-$root/tools/target/release/nodefs}
+
+[ $# -ge 2 ] || { sed -n '2,15p' "$0" >&2; exit 2; }
+command=$1
+image=$2
+shift 2
+
+format() {
+    if [ -x "$nodefs" ] && "$nodefs" ls "$image" / >/dev/null 2>&1; then
+        echo nodefs
+    else
+        echo fat
+    fi
+}
+kind=$(format)
+
+case $kind:$command in
+    *:format) echo "$kind" ;;
+
+    nodefs:put) exec "$nodefs" put "$image" "$@" ;;
+    nodefs:get) exec "$nodefs" get "$image" "$@" ;;
+    nodefs:cat) exec "$nodefs" cat "$image" "$@" ;;
+    nodefs:ls) exec "$nodefs" ls "$image" "$@" ;;
+    nodefs:exists) exec "$nodefs" ls "$image" "$1" >/dev/null 2>&1 ;;
+    nodefs:mkdir) exec "$nodefs" mkdir "$image" "$@" ;;
+    nodefs:rm)
+        for path in "$@"; do
+            "$nodefs" rm "$image" "$path" 2>/dev/null || true
+        done ;;
+
+    fat:put)
+        # The last argument is the destination; mcopy wants it as ::PATH.
+        dest=
+        for arg in "$@"; do dest=$arg; done
+        count=$#
+        index=0
+        for arg in "$@"; do
+            index=$((index + 1))
+            [ "$index" -lt "$count" ] || break
+            set -- "$@" "$arg"
+        done
+        shift "$count"
+        exec mcopy -s -o -i "$image" "$@" "::$dest" ;;
+    fat:get) exec mcopy -o -i "$image" "::$1" "$2" ;;
+    fat:cat) exec mtype -i "$image" "::$1" ;;
+    fat:ls) exec mdir -i "$image" "::${1:-/}" ;;
+    fat:exists) exec mdir -i "$image" "::$1" >/dev/null 2>&1 ;;
+    fat:mkdir)
+        for path in "$@"; do
+            mmd -D s -i "$image" "::$path" 2>/dev/null || true
+        done ;;
+    fat:rm)
+        for path in "$@"; do
+            mdel -i "$image" "::$path" >/dev/null 2>&1 || true
+        done ;;
+
+    *) echo "disk: unknown command $command" >&2; exit 2 ;;
+esac

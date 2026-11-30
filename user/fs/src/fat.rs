@@ -33,10 +33,11 @@
 //!
 //! * **FAT12.** Twelve-bit entries straddle byte boundaries; nothing this side
 //!   of a floppy uses it.
-//! * **Creating long names.** Long names are *read* -- the assembly of
-//!   `0x0F` entries is in [`Fat::list`] -- but a file created here gets an
-//!   8.3 name, and a request for a name that does not fit one is refused
-//!   rather than silently mangled.
+//! * **Long names outside printable ASCII, or over 195 characters.** A
+//!   name that fits 8.3 gets a plain record; any other gets long-name
+//!   entries in front of a unique `NAME~N.EXT` alias, all in one sector so
+//!   that `unlink` removes them together. Names this cannot write are
+//!   refused rather than silently mangled.
 //! * **Timestamps.** NodeOS's clock is nanoseconds since boot; there is no
 //!   wall clock to write into a directory entry, so created and modified
 //!   dates are left as the host tools set them.
@@ -882,15 +883,24 @@ impl Fat {
     // Creating and removing
     // -----------------------------------------------------------------------
 
-    /// Find a free slot in `dir`, growing the directory if it is a chain.
-    fn free_slot(&mut self, dir: Dir) -> Result<(u64, usize), Error> {
+    /// Find `count` consecutive free slots in one sector of `dir`, growing
+    /// the directory if it is a chain. A long name's entries and its record
+    /// are kept in one sector, which is what lets `unlink` mark them all
+    /// with one write.
+    fn free_slots(&mut self, dir: Dir, count: usize) -> Result<(u64, usize), Error> {
         let sectors = self.dir_sectors(dir)?;
         for sector in &sectors {
             let mut bytes = vec![0u8; SECTOR_SIZE];
             self.disk.read(*sector, &mut bytes)?;
+            let mut run = 0;
             for offset in (0..SECTOR_SIZE).step_by(ENTRY_SIZE) {
                 if bytes[offset] == ENTRY_END || bytes[offset] == ENTRY_DELETED {
-                    return Ok((*sector, offset));
+                    run += 1;
+                    if run == count {
+                        return Ok((*sector, offset + ENTRY_SIZE - count * ENTRY_SIZE));
+                    }
+                } else {
+                    run = 0;
                 }
             }
         }
@@ -912,14 +922,28 @@ impl Fat {
         if self.find(dir, &name).is_ok() {
             return Err(Error::AlreadyExists);
         }
-        let short = short_name_bytes(&name).ok_or(Error::InvalidArgument)?;
+        // A name that fits 8.3 gets only a short record, as before; any other
+        // gets long-name entries in front of a unique `NAME~N.EXT` alias, as
+        // every other FAT implementation writes them.
+        let (short, long) = match short_name_bytes(&name) {
+            Some(short) => (short, None),
+            None => {
+                let units = long_name_units(&name).ok_or(Error::InvalidArgument)?;
+                (self.unique_alias(dir, &name)?, Some(units))
+            }
+        };
+        let long_entries = long.as_ref().map_or(0, |units| units.len().div_ceil(13));
+        if long_entries + 1 > SECTOR_SIZE / ENTRY_SIZE {
+            // More than 195 characters: the entries would not fit one sector.
+            return Err(Error::InvalidArgument);
+        }
 
         // A directory's cluster is allocated before its record because the
         // record has to name it (and its own `.` entry points back at it). If
         // there is no room for the record after all -- a full FAT16 root, say
         // -- release the cluster again rather than leaking it.
         let cluster = if directory { self.allocate()? } else { 0 };
-        let (sector, offset) = match self.free_slot(dir) {
+        let (sector, first) = match self.free_slots(dir, long_entries + 1) {
             Ok(slot) => slot,
             Err(error) => {
                 if cluster >= 2 {
@@ -930,6 +954,16 @@ impl Fat {
         };
         let mut bytes = vec![0u8; SECTOR_SIZE];
         self.disk.read(sector, &mut bytes)?;
+        if let Some(units) = &long {
+            let checksum = short_name_checksum(&short);
+            for index in 0..long_entries {
+                // Highest ordinal first; the last part is marked with 0x40.
+                let ordinal = long_entries - index;
+                let at = first + index * ENTRY_SIZE;
+                write_long_entry(&mut bytes[at..at + ENTRY_SIZE], units, ordinal, ordinal == long_entries, checksum);
+            }
+        }
+        let offset = first + long_entries * ENTRY_SIZE;
         let record = &mut bytes[offset..offset + ENTRY_SIZE];
         record.fill(0);
         record[..11].copy_from_slice(&short);
@@ -949,6 +983,54 @@ impl Fat {
             record_sector: sector,
             record_offset: offset,
         })
+    }
+
+    /// A `BASIS~N.EXT` short name for `name` that no record in `dir` has.
+    fn unique_alias(&mut self, dir: Dir, name: &str) -> Result<[u8; 11], Error> {
+        let (base, extension) = match name.rfind('.') {
+            Some(dot) if dot > 0 => (&name[..dot], &name[dot + 1..]),
+            _ => (name, ""),
+        };
+        let squash = |part: &str, limit: usize| -> Vec<u8> {
+            part.bytes()
+                .filter(|byte| *byte != b' ' && *byte != b'.')
+                .map(|byte| if valid_short_char(byte) { byte.to_ascii_uppercase() } else { b'_' })
+                .take(limit)
+                .collect()
+        };
+        let basis = squash(base, 8);
+        let extension = squash(extension, 3);
+        let mut taken = Vec::new();
+        for sector in self.dir_sectors(dir)? {
+            let mut bytes = vec![0u8; SECTOR_SIZE];
+            self.disk.read(sector, &mut bytes)?;
+            for record in bytes.chunks_exact(ENTRY_SIZE) {
+                if record[0] == ENTRY_END {
+                    break;
+                }
+                if record[0] != ENTRY_DELETED && record[0x0B] != ATTR_LONG_NAME {
+                    let mut short = [0u8; 11];
+                    short.copy_from_slice(&record[..11]);
+                    taken.push(short);
+                }
+            }
+        }
+        for number in 1u32..1_000_000 {
+            let tail = alloc::format!("~{number}");
+            let keep = basis.len().min(8 - tail.len()).max(1);
+            let mut short = [b' '; 11];
+            let mut base_bytes: Vec<u8> = basis.iter().copied().take(keep).collect();
+            if base_bytes.is_empty() {
+                base_bytes.push(b'_');
+            }
+            base_bytes.extend_from_slice(tail.as_bytes());
+            short[..base_bytes.len()].copy_from_slice(&base_bytes);
+            short[8..8 + extension.len()].copy_from_slice(&extension);
+            if !taken.contains(&short) {
+                return Ok(short);
+            }
+        }
+        Err(Error::NoSpace)
     }
 
     /// Write the `.` and `..` entries a new directory must start with.
@@ -1094,6 +1176,47 @@ fn short_name_bytes(name: &str) -> Option<[u8; 11]> {
         out[8 + index] = byte.to_ascii_uppercase();
     }
     Some(out)
+}
+
+/// `name` as the UTF-16 units of a long name, or `None` if it is not one
+/// this filesystem writes: printable ASCII only (it has no case-folding
+/// tables to compare anything else, see [`long_name_part`]), none of the
+/// characters FAT forbids, at most 255 units, and not ending in a dot or space.
+fn long_name_units(name: &str) -> Option<Vec<u16>> {
+    if name.is_empty() || name.len() > 255 || name.ends_with('.') || name.ends_with(' ') {
+        return None;
+    }
+    name.bytes()
+        .map(|byte| ((0x20..0x7F).contains(&byte) && !b"\\/:*?\"<>|".contains(&byte)).then_some(byte as u16))
+        .collect()
+}
+
+/// The checksum of an 8.3 name that ties long-name entries to their record.
+fn short_name_checksum(short: &[u8; 11]) -> u8 {
+    short.iter().fold(0u8, |sum, byte| sum.rotate_right(1).wrapping_add(*byte))
+}
+
+/// Fill one long-name entry: part `ordinal` (from 1) of `units`, thirteen
+/// units per entry, NUL-terminated and padded with 0xFFFF after the name.
+fn write_long_entry(record: &mut [u8], units: &[u16], ordinal: usize, last: bool, checksum: u8) {
+    record.fill(0);
+    record[0] = ordinal as u8 | if last { 0x40 } else { 0 };
+    record[0x0B] = ATTR_LONG_NAME;
+    record[0x0D] = checksum;
+    let start = (ordinal - 1) * 13;
+    let mut slot = 0;
+    for range in [1..11usize, 14..26, 28..32] {
+        for pair in record[range].chunks_exact_mut(2) {
+            let index = start + slot;
+            let unit = match index.cmp(&units.len()) {
+                core::cmp::Ordering::Less => units[index],
+                core::cmp::Ordering::Equal => 0x0000,
+                core::cmp::Ordering::Greater => 0xFFFF,
+            };
+            pair.copy_from_slice(&unit.to_le_bytes());
+            slot += 1;
+        }
+    }
 }
 
 /// Whether a byte may appear in an 8.3 name.

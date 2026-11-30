@@ -28,7 +28,7 @@ The line editor tracks its origin as text wraps and the terminal scrolls.
 History recalls erase any old suffix. Ctrl+A/E/U/K/W/C/L, Delete and the usual
 navigation keys are interpreted in the shell, with Control checked as a modifier
 rather than assuming control bytes arrive from the keyboard. Completion includes
-packaged NXF names from `/bin`, in addition to builtins and filesystem paths.
+the commands along `PATH` (`/system/commands`), in addition to builtins and filesystem paths.
 Input is capped at 2048 characters and history at 128 adjacent-distinct entries.
 
 The parser first validates the whole input. Single quotes are literal; double
@@ -48,7 +48,7 @@ counts both wraps and newlines before pausing for input.
 
 Checks: `make test-shell`, `make test-shell-parser`, `make test-fat-read` and
 `make test-terminal`. The QEMU workflow test uses an isolated disk and validates
-saved bytes with mtools after the guest shuts down.
+saved bytes on the host (scripts/disk) after the guest shuts down.
 
 ## Readability and text size
 

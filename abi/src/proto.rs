@@ -164,6 +164,12 @@ pub const FS_CLOSE: u32 = 0x300B;
 /// Set a file's length, truncating or extending it. Payload:
 /// [`FsTruncateRequest`].
 pub const FS_TRUNCATE: u32 = 0x300C;
+/// Move a node to a new path, replacing a file already there. Payload: the
+/// old path, a NUL, the new path. Atomic where the volume supports it; a
+/// volume that cannot rename answers `NotSupported`, and the client copies.
+pub const FS_RENAME: u32 = 0x300D;
+/// Make everything written so far durable before replying. Empty payload.
+pub const FS_SYNC: u32 = 0x300E;
 
 /// Node kinds.
 pub mod fs_kind {
@@ -265,7 +271,7 @@ pub struct FsStatFs {
     pub requests: u64,
     /// Bytes in one allocation unit.
     pub block_size: u64,
-    /// Filesystem type, as a four-character tag ("FAT6", "FAT3").
+    /// Filesystem type, as an eight-byte NUL-padded tag ("FAT16", "FAT32", "NODEFS").
     pub kind: u64,
 }
 

@@ -1,0 +1,13 @@
+[package]
+name = "nodefs-tool"
+version = "0.1.0"
+edition = "2021"
+
+# Make, fill and inspect NodeFS disk images from the host: what mtools was
+# for the FAT disk. See docs/FILESYSTEM.md.
+[[bin]]
+name = "nodefs"
+path = "src/main.rs"
+
+[dependencies]
+nodefs = { path = "../../nodefs" }

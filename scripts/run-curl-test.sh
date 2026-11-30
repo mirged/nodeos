@@ -61,14 +61,14 @@ if ! wait_for_exits 1 90; then
 fi
 expect "hello from the host"
 
-echo "${NAME}: curl --output /DOWNLOAD.TXT, then read it back"
-type_line "curl -s -o /DOWNLOAD.TXT http://10.0.2.2:${HTTP_PORT}/HELLO.TXT"
+echo "${NAME}: curl --output /tmp/download.txt, then read it back"
+type_line "curl -s -o /tmp/download.txt http://10.0.2.2:${HTTP_PORT}/HELLO.TXT"
 wait_for_exits 2 90
-type_line "cat /DOWNLOAD.TXT"
+type_line "cat /tmp/download.txt"
 wait_for_log "hello from the host" 20
 
-echo "${NAME}: 256 KiB over TCP, to /BIG.TXT"
-type_line "curl -s -o /BIG.TXT http://10.0.2.2:${HTTP_PORT}/BIG.BIN"
+echo "${NAME}: 256 KiB over TCP, to /tmp/big.txt"
+type_line "curl -s -o /tmp/big.txt http://10.0.2.2:${HTTP_PORT}/BIG.BIN"
 if ! wait_for_exits 3 180; then
     echo "${NAME}: FAIL -- the large transfer did not finish" >&2
     plain_log | grep -E "curl|lx:|net:" | tail -30 >&2
@@ -98,16 +98,16 @@ kill "${HTTP_PID}" 2>/dev/null
 # host served. A short page cannot make this check -- it covers the whole path,
 # including the send and receive loops that handle partial transfers.
 big_copy="${ROOT}/build/curl-big-copy.bin"
-if mcopy -o -i "${DISK}" ::/BIG.TXT "${big_copy}" 2>/dev/null; then
+if "${ROOT}/scripts/disk" get "${DISK}" /tmp/big.txt "${big_copy}" 2>/dev/null; then
     if cmp -s "${big_copy}" "${SERVE}/BIG.BIN"; then
-        echo "${NAME}: OK   /BIG.TXT is identical to the 256 KiB the host served"
+        echo "${NAME}: OK   /tmp/big.txt is identical to the 256 KiB the host served"
     else
-        echo "${NAME}: FAIL -- /BIG.TXT differs from what the host served" >&2
+        echo "${NAME}: FAIL -- /tmp/big.txt differs from what the host served" >&2
         fail=1
     fi
     rm -f "${big_copy}"
 else
-    echo "${NAME}: FAIL -- curl left no /BIG.TXT on the disk" >&2
+    echo "${NAME}: FAIL -- curl left no /tmp/big.txt on the disk" >&2
     fail=1
 fi
 

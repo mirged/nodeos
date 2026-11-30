@@ -31,7 +31,7 @@ extern "C" {
 
 /// The environment every program starts with. NodeOS has no ambient one to
 /// inherit, and the shell does not pass one yet.
-const ENVIRONMENT: &[&str] = &["PATH=/bin", "HOME=/", "TERM=dumb", "LANG=C"];
+const ENVIRONMENT: &[&str] = &["PATH=/system/commands", "HOME=/home", "TERM=dumb", "LANG=C"];
 
 // Auxiliary vector keys musl reads.
 const AT_NULL: usize = 0;

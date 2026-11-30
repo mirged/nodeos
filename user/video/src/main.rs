@@ -1,7 +1,7 @@
 //! `video` -- the NodeOS video player, for `.BAP` files.
 //!
 //! ```text
-//!   video                 the list of videos in /VIDEOS (and / )
+//!   video                 the list of videos in /home/videos (and /home)
 //!   video FILE [FILE...]  play these, in order, as a playlist
 //! ```
 //!
@@ -13,7 +13,7 @@
 //! carrying its own slice of a mono soundtrack (see `bap.rs`). It is what a
 //! machine with no codecs can play at full rate, and any video converts to it
 //! with `tools/encode.sh`. The disk ships with a homebrew demo,
-//! `/VIDEOS/DEMO.BAP`, generated from `tools/gen_demo.c`.
+//! `/home/videos/demo.bap`, generated from `tools/gen_demo.c`.
 //!
 //! The pieces: `files` reads from the filesystem, `bap` parses and decodes,
 //! `screen` owns the surface, `sound` the mixer, `input` the keys, `browser`
@@ -47,7 +47,7 @@ use screen::{Screen, CELL};
 use sound::Sound;
 
 /// Where the list looks, in order.
-const DIRECTORIES: &[&str] = &["/VIDEOS", "/"];
+const DIRECTORIES: &[&str] = &["/home/videos", "/home"];
 
 libnode::main! {
     fn main(env: Env) -> i32 {

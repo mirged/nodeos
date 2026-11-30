@@ -23,7 +23,8 @@ REPL at the console. `make test-lua` builds it and checks it in QEMU.
 | Shell: a program runs in the foreground, so it owns the console until it exits | `user/shell/src/main.rs` | done (in the shell itself) |
 | K2 futex, threads | | not started: `clone` returns `ENOSYS` |
 | K3: a parent reads a child's exit code (`HandleInfo::exit_code`) | `kernel/src/syscall/mod.rs` | done; `process_kill` not started |
-| K4-K7: `fork`/`exec`, signals | | not started |
+| Spawn: `posix_spawn` (`clone(CLONE_VM\|CLONE_VFORK)`), `execve`, `wait4`, in-process pipes | `user/lx/src/spawn.rs` | done: GCC's driver runs `cc1`, `as`, `collect2` and `ld` (`docs/GCC.md`) |
+| K4-K7: copying `fork`, signals | | not started |
 | K8: wall clock and entropy | | not started: realtime starts at the epoch at boot, `getrandom` is xorshift |
 | Sockets: AF_INET TCP/UDP through the network service (`docs/NET.md`) | `user/lx/src/net.rs`, `user/net/` | done: curl 8.11 over HTTP |
 | Raw-mode terminal input and line-editor escape sequences | `user/lx/src/fs.rs`, `user/libdraw/src/text.rs` | done: kirc 1.2.2 talks IRC over the network |
@@ -31,7 +32,8 @@ REPL at the console. `make test-lua` builds it and checks it in QEMU.
 What liblx answers today: `read`, `write`, `readv`, `writev`, `pread64` and
 `pwrite64`; `open`, `openat`, `close`, `lseek` and `ftruncate`; `stat`, `fstat`,
 `lstat` and `newfstatat`; `access` and `faccessat`; `getdents64`, `getcwd`,
-`chdir`, `mkdir`, `unlink`, `rmdir` and `rename` (done by copying);
+`chdir`, `mkdir`, `unlink`, `rmdir` and `rename` (atomic on NodeFS, by copying on FAT);
+`fsync`, `fdatasync` and `sync` (an `FS_SYNC` commit);
 `dup`, `dup2`, `dup3`, `fcntl`, `ioctl` (`TCGETS`, `TCSETS*`, `TIOCGWINSZ`,
 `FIONBIO`) and `poll`/`ppoll` (over files, the console and sockets);
 `socket`, `connect`, `bind`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`,

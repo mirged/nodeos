@@ -70,6 +70,10 @@ const STATUS_FAILED: u8 = 128;
 const BLK_IN: u32 = 0;
 /// Request type: write to the disk.
 const BLK_OUT: u32 = 1;
+/// Request type: make every completed write durable.
+const BLK_FLUSH: u32 = 4;
+/// Feature bit: the device has a write cache and accepts `BLK_FLUSH`.
+const FEATURE_FLUSH: u32 = 1 << 9;
 
 /// Descriptor flag: the chain continues at `next`.
 const DESC_NEXT: u16 = 1;
@@ -123,6 +127,8 @@ pub struct VirtioBlk {
     capacity: u64,
     /// Requests completed, for diagnostics.
     requests: u64,
+    /// Whether the device negotiated `FEATURE_FLUSH`.
+    flush: bool,
 }
 
 impl VirtioBlk {
@@ -135,12 +141,15 @@ impl VirtioBlk {
         device.write8(IO, REG_STATUS, STATUS_ACKNOWLEDGE)?;
         device.write8(IO, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER)?;
 
-        // Accept no optional features. Everything this driver uses -- one
-        // queue, read and write, a capacity in the configuration space -- is
-        // in the base device, so there is nothing to negotiate and nothing
-        // that can go wrong in the negotiation.
-        let _offered = device.read32(IO, REG_DEVICE_FEATURES)?;
-        device.write32(IO, REG_DRIVER_FEATURES, 0)?;
+        // Accept one optional feature: FLUSH, when the device offers it.
+        // A copy-on-write filesystem commits by writing new blocks and then
+        // a superblock that points at them, and the superblock must not
+        // reach the disk before the blocks do; a flush between the two is
+        // what orders them. A device without the feature has no volatile
+        // cache to flush, so completed writes are already durable.
+        let offered = device.read32(IO, REG_DEVICE_FEATURES)?;
+        let accepted = offered & FEATURE_FLUSH;
+        device.write32(IO, REG_DRIVER_FEATURES, accepted)?;
 
         device.write16(IO, REG_QUEUE_SELECT, 0)?;
         let queue_size = device.read16(IO, REG_QUEUE_SIZE)?;
@@ -195,7 +204,16 @@ impl VirtioBlk {
             used_index: 0,
             capacity,
             requests: 0,
+            flush: accepted != 0,
         })
+    }
+
+    /// Wait until every write that has completed is durable.
+    pub fn flush(&mut self) -> Result<(), Error> {
+        if !self.flush {
+            return Ok(());
+        }
+        self.request(BLK_FLUSH, 0, 0)
     }
 
     /// Sectors on the disk.
@@ -271,15 +289,19 @@ impl VirtioBlk {
                 flags: DESC_NEXT,
                 next: 1,
             });
-            descriptors.add(1).write_volatile(Descriptor {
-                address: self.dma.phys() + self.data_offset,
-                length: length as u32,
-                // The direction is from the *device's* point of view: it writes
-                // the buffer for a read and reads it for a write.
-                flags: DESC_NEXT | if kind == BLK_IN { DESC_WRITE } else { 0 },
-                next: 2,
-            });
-            descriptors.add(2).write_volatile(Descriptor {
+            // A flush carries no data: the header goes straight to the status.
+            let status_descriptor = if length == 0 { 1 } else { 2 };
+            if length != 0 {
+                descriptors.add(1).write_volatile(Descriptor {
+                    address: self.dma.phys() + self.data_offset,
+                    length: length as u32,
+                    // The direction is from the *device's* point of view: it
+                    // writes the buffer for a read and reads it for a write.
+                    flags: DESC_NEXT | if kind == BLK_IN { DESC_WRITE } else { 0 },
+                    next: 2,
+                });
+            }
+            descriptors.add(status_descriptor).write_volatile(Descriptor {
                 address: self.dma.phys() + self.status_offset,
                 length: 1,
                 flags: DESC_WRITE,

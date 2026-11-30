@@ -8,7 +8,7 @@
 //! `ndos_*` functions declared in `include/nodeos_platform.h`.
 //!
 //! Doom is an ordinary disk program now: launched from the shell with
-//! `run /bin/doom.nxf`, reading `/DOOM.WAD` from the filesystem like any other
+//! `doom`, reading its IWAD (`/system/packages/doom/doom.wad`) from the filesystem like any other
 //! client. It used to be a boot module handed the IWAD by the launcher, which
 //! meant it could not be started any other way. Loading from the filesystem
 //! removes that distinction and is the reason Doom needs no authority the shell
@@ -52,8 +52,8 @@ const WANTED_WIDTH: u32 = 640;
 /// See [`WANTED_WIDTH`].
 const WANTED_HEIGHT: u32 = 400;
 
-/// Where the IWAD lives on the NodeOS disk.
-const IWAD_PATH: &[u8] = b"/DOOM.WAD";
+/// Where the IWAD lives on the NodeOS disk: Doom's package (docs/LAYOUT.md).
+const IWAD_PATH: &[u8] = b"/system/packages/doom/doom.wad";
 
 fn run(mut env: Env) -> i32 {
     println!("doom: starting");
@@ -195,7 +195,7 @@ fn run(mut env: Env) -> i32 {
     unsafe { doom_main(argv.len() as i32 - 1, argv.as_mut_ptr()) }
 }
 
-/// Read `/DOOM.WAD` into a memory object, returning it and its exact size.
+/// Read the IWAD into a memory object, returning it and its exact size.
 ///
 /// The reply buffer for each read is one 32 KiB chunk, the filesystem
 /// service's own maximum, and sits inside the runtime allocator's largest size

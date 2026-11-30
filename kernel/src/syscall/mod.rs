@@ -277,15 +277,13 @@ fn sys_process_load(args: &Args) -> Result<i64, Error> {
         .get_checked(handle_of(args.a1), Rights::READ)
         .map_err(map_object_error)?;
     let image = object_arc::<Vmo>(image_handle.object())?;
-    let size = args.a2 as usize;
-    if size == 0 || size > image.size() as usize || size > 64 * 1024 * 1024 {
+    let size = args.a2;
+    if size == 0 || size > image.size() || size > 256 * 1024 * 1024 {
         return Err(Error::InvalidArgument);
     }
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size).map_err(|_| Error::NoMemory)?;
-    bytes.resize(size, 0);
-    image.read(0, &mut bytes).map_err(|_| Error::InvalidArgument)?;
-    let loaded = crate::loader::load(&child, &bytes, child.granted()).map_err(|error| match error {
+    // Loaded straight from the VMO: an image need not fit in one kernel
+    // heap block (4 MiB), only in the caller's memory object.
+    let loaded = crate::loader::load_from_vmo(&child, &image, size, child.granted()).map_err(|error| match error {
         crate::loader::LoadError::NoMemory => Error::NoMemory,
         crate::loader::LoadError::CapabilityDenied(_) => Error::CapabilityDenied,
         crate::loader::LoadError::Format(_)

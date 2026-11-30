@@ -3,24 +3,24 @@
 # Two commands are all you need:
 #
 #   make        Build the kernel, the userspace programs, the bootable ISO and
-#               the FAT disk image. The disk carries /bin/*.nxf and, when one is
-#               present, /DOOM.WAD.
+#               the disk image, laid out as docs/LAYOUT.md describes: commands
+#               in /system/commands, your files in /home.
 #   make run    Boot the full-screen shell in QEMU -- display, console and shell,
-#               with the disk attached. Type `run /bin/doom.nxf` at the shell.
+#               with the disk attached. Type `doom` at the shell.
 #
 # Everything below is for debugging and CI. `make help` lists it all.
 #
 # Common overrides (VAR=value):
 #   PROFILE=debug      debug-build the kernel and userspace
 #   QEMU_MEM=1G        give the guest more memory
-#   DOOM_WAD=/path...  package a different IWAD as /DOOM.WAD
-#   DISK_SIZE_MB=128   larger filesystem image
+#   DOOM_WAD=/path...  package a different IWAD (as /system/packages/doom/doom.wad)
+#   DISK_SIZE_MB=512   larger filesystem image
 #   AUDIODEV=none      keep the host quiet
 #   QEMU_ACCEL="-accel tcg"  run without KVM
 #
 # Linux programs (docs/MUSL.md) are built separately, because building them
 # fetches musl and Lua once: `make lx-apps` puts them in build/lx, and from
-# then on `make` copies them onto the disk as /bin/hello.nxf and /bin/lua.nxf.
+# then on `make` copies them onto the disk into /system/commands.
 
 PROFILE      ?= release
 QEMU         ?= qemu-system-x86_64
@@ -45,17 +45,25 @@ AUDIODEV     ?= sdl
 comma        := ,
 AUDIODEV_ARGS ?= $(if $(filter wav,$(AUDIODEV)),wav$(comma)path=$(BUILD)/audio.wav,$(AUDIODEV))
 
-# Storage: a FAT16 image built on the host with mtools.
+# Storage: a NodeFS image built on the host with tools/nodefs
+# (docs/FILESYSTEM.md). DISK_FORMAT=fat builds a FAT image with mtools
+# instead, which NodeOS still mounts. scripts/disk reads and writes either.
 DISK         ?= $(BUILD)/disk.img
-DISK_SIZE_MB ?= 128
+DISK_SIZE_MB ?= 256
+DISK_FORMAT  ?= nodefs
+# The modules GRUB boots (grub/grub.cfg). On the disk they live in
+# /system/boot; every other module is a command, in /system/commands.
+BOOT_SET     := init display audio net fs console shell
 DOOM_WAD     ?= DOOM.WAD
 # Videos for `video`: the homebrew demo, generated at build time, and any .BAP
 # files dropped in $(VIDEOS_DIR) (untracked; see videos/README.md). All of
-# them land in /VIDEOS on the disk.
+# them land in /home/videos on the disk, with lower-case names.
 VIDEOS_DIR   ?= videos
 DEMO_BAP     := $(BUILD)/videos/DEMO.BAP
 
 NXFPACK      := tools/target/release/nxfpack
+NODEFS       := tools/target/release/nodefs
+DISKTOOL     := scripts/disk
 USER_DIR     := target/user/x86_64-unknown-linux-gnu/$(PROFILE)
 MODULE_DIR   := $(BUILD)/modules
 
@@ -73,10 +81,10 @@ QEMU_FLAGS   := -machine q35 -cpu $(QEMU_CPU) -smp $(QEMU_SMP) -m $(QEMU_MEM) \
                 -netdev user,id=net0 -device e1000,netdev=net0 \
                 -drive file=$(DISK),if=virtio,format=raw
 
-.PHONY: all build kernel tools user modules iso disk run debug sysroot lx lx-apps curl kirc demo-video \
+.PHONY: all build kernel tools user modules iso disk run debug sysroot lx lx-apps curl kirc gcc demo-video \
         test test-fs test-apps test-video test-cc test-edit test-audio test-shell test-shell-parser test-fat-read test-terminal test-doom-libc test-lua \
-        test-net test-curl test-kirc \
-        test-shell-features test-editor stress test-stress \
+        test-net test-curl test-kirc test-gcc \
+        test-shell-features test-editor test-nodefs stress test-stress \
         fmt clippy clean help
 
 # --- What you actually run --------------------------------------------------
@@ -126,7 +134,7 @@ modules: tools user
 		--stack 256K --heap 4M --max-memory 32M
 	$(NXFPACK) $(USER_DIR)/fs -o $(MODULE_DIR)/fs.nxf --name fs --service --strict \
 		--cap FILE_READ --cap FILE_WRITE --cap FILE_CREATE --cap DEVICE --cap CHANNEL --cap MEMORY \
-		--stack 256K --heap 8M --max-memory 64M
+		--stack 256K --heap 24M --max-memory 64M
 	$(NXFPACK) $(USER_DIR)/doom -o $(MODULE_DIR)/doom.nxf --name doom \
 		--cap CHANNEL --cap MEMORY --cap CLOCK --cap AUDIO \
 		--stack 1M --heap 2M --max-memory 128M
@@ -159,12 +167,19 @@ sysroot: $(SYSROOT)/lib/libc.a
 $(SYSROOT)/lib/libc.a: scripts/build-musl.sh $(shell find user/lx/musl -type f)
 	scripts/build-musl.sh $(SYSROOT)
 
-# liblx is built with the rest of userspace; C programs link this copy, in
-# which libnode's memcpy and friends are weak so that musl's take precedence.
+# liblx is built with the rest of userspace. C programs link this copy: one
+# relocatable object in which only the entry points C calls stay global. The
+# rest -- libnode, Rust's core, alloc and compiler builtins, and libnode's
+# memcpy and friends -- is local, so musl's string functions win and a
+# program with a Rust runtime of its own (a std program) links without
+# duplicate symbols.
+LX_EXPORTS := _start __lx_syscall __lx_clone __lx_clone_resume
 lx: user
 	@mkdir -p $(LX_DIR)
-	objcopy $(foreach sym,memcpy memmove memset memcmp bcmp strlen,--weaken-symbol=$(sym)) \
-		$(USER_DIR)/liblx.a $(LIBLX)
+	ld -r --whole-archive $(USER_DIR)/liblx.a -o $(LX_DIR)/liblx.o
+	objcopy $(foreach sym,$(LX_EXPORTS),--keep-global-symbol=$(sym)) $(LX_DIR)/liblx.o
+	rm -f $(LIBLX)
+	ar rcs $(LIBLX) $(LX_DIR)/liblx.o
 
 # hello and Lua, compiled with scripts/lx-cc and packed as NXF.
 lx-apps: sysroot lx tools
@@ -177,9 +192,17 @@ curl: sysroot lx tools
 	scripts/build-curl.sh $(NXFPACK)
 
 # kirc, the IRC client, built and packed the same way. Once built, `make` puts
-# it on the disk as /bin/kirc.nxf.
+# it on the disk as /system/commands/kirc.nxf.
 kirc: sysroot lx tools
 	scripts/build-kirc.sh $(NXFPACK)
+
+# GCC 14 and binutils 2.43 that run on NodeOS, installed under /gcc on the
+# disk (docs/GCC.md). Not part of `make`: the first build fetches GCC and
+# compiles it twice, which takes a while. Once built, `make` puts it on the
+# disk. Needs `rustup target add x86_64-unknown-linux-musl` for nxfpack.
+GCC_TREE     := $(BUILD)/gcc/disk/gcc
+gcc: sysroot lx tools
+	scripts/build-gcc.sh
 
 # The interactive ISO: every module, and a GRUB menu whose default entry boots
 # the full-screen shell.
@@ -209,37 +232,50 @@ $(ISO_TEST): kernel modules grub/grub-test.cfg
 	grub-mkrescue -o $(ISO_TEST) $(ISODIR_TEST)
 
 disk: $(DISK)
-$(DISK): modules README.md $(DEMO_BAP)
+$(DISK): modules tools $(DEMO_BAP) $(wildcard docs/*.md) README.md $(wildcard user/gcc/tests/*.c)
 	@mkdir -p $(BUILD)
+ifeq ($(DISK_FORMAT),fat)
 	dd if=/dev/zero of=$(DISK) bs=1M count=$(DISK_SIZE_MB) status=none
 	mformat -i $(DISK) -v NODEOS ::
-	mmd -i $(DISK) ::/docs
-	mmd -i $(DISK) ::/bin
-	mmd -i $(DISK) ::/tests
-	printf 'NodeOS on a real filesystem.\r\nThis file was put here by mtools on the host.\r\n' > $(BUILD)/readme.tmp
-	mcopy -i $(DISK) $(BUILD)/readme.tmp ::/README.TXT
-	mcopy -i $(DISK) README.md ::/docs/NODEOS.MD
-	mcopy -i $(DISK) $(MODULE_DIR)/*.nxf ::/bin/
-	mcopy -i $(DISK) user/cc/tests/hello.c ::/TESTS/HELLO.C
-	mcopy -i $(DISK) user/lx/tests/hello.lua ::/TESTS/HELLO.LUA
+else
+	$(NODEFS) mkfs $(DISK) $(DISK_SIZE_MB) NODEOS
+endif
+	@# The layout is docs/LAYOUT.md: four directories at the root, nothing else.
+	$(DISKTOOL) mkdir $(DISK) /system/boot /system/commands /system/packages /system/docs \
+	  /home/examples /home/videos /state /tmp
+	$(DISKTOOL) put $(DISK) $(foreach m,$(BOOT_SET),$(MODULE_DIR)/$(m).nxf) /system/boot/
+	$(DISKTOOL) put $(DISK) $(filter-out $(foreach m,$(BOOT_SET),$(MODULE_DIR)/$(m).nxf),$(wildcard $(MODULE_DIR)/*.nxf)) /system/commands/
+	$(DISKTOOL) put $(DISK) README.md /system/docs/nodeos.md
+	@for doc in docs/*.md; do \
+	  name=$$(basename "$$doc" | tr 'A-Z' 'a-z'); \
+	  $(DISKTOOL) put $(DISK) "$$doc" "/system/docs/$$name" || exit 1; \
+	done
+	$(DISKTOOL) put $(DISK) user/cc/tests/hello.c /home/examples/hello.c
+	$(DISKTOOL) put $(DISK) user/lx/tests/hello.lua /home/examples/hello.lua
+	$(DISKTOOL) put $(DISK) user/gcc/tests/sieve.c user/gcc/tests/main.c user/gcc/tests/util.c /home/examples/
 	@if ls $(LX_DIR)/*.nxf >/dev/null 2>&1; then \
-	  mcopy -i $(DISK) $(LX_DIR)/*.nxf ::/bin/; \
+	  $(DISKTOOL) put $(DISK) $(LX_DIR)/*.nxf /system/commands/; \
 	  echo "disk: packaged Linux programs: $$(cd $(LX_DIR) && echo *.nxf)"; \
 	fi
 	@if [ -f "$(DOOM_WAD)" ]; then \
-	  mcopy -i $(DISK) "$(DOOM_WAD)" ::/DOOM.WAD; \
-	  echo "disk: packaged $(DOOM_WAD) as /DOOM.WAD"; \
+	  $(DISKTOOL) mkdir $(DISK) /system/packages/doom; \
+	  $(DISKTOOL) put $(DISK) "$(DOOM_WAD)" /system/packages/doom/doom.wad; \
+	  echo "disk: packaged $(DOOM_WAD) as /system/packages/doom/doom.wad"; \
 	else \
-	  echo "disk: note: no $(DOOM_WAD); '/bin/doom.nxf' will have no IWAD to load"; \
+	  echo "disk: note: no $(DOOM_WAD); doom will have no IWAD to load"; \
 	fi
-	mmd -i $(DISK) ::/VIDEOS
-	mcopy -i $(DISK) $(DEMO_BAP) ::/VIDEOS/DEMO.BAP
-	@if ls $(VIDEOS_DIR)/*.[bB][aA][pP] >/dev/null 2>&1; then \
-	  mcopy -i $(DISK) $(VIDEOS_DIR)/*.[bB][aA][pP] ::/VIDEOS/; \
-	  echo "disk: packaged videos: $$(cd $(VIDEOS_DIR) && echo *.[bB][aA][pP])"; \
+	@if [ -d "$(GCC_TREE)" ]; then \
+	  $(DISKTOOL) put $(DISK) "$(GCC_TREE)" /system/packages/; \
+	  $(DISKTOOL) put $(DISK) "$(BUILD)/gcc/disk/gcc.nxf" /system/commands/gcc.nxf; \
+	  echo "disk: packaged GCC under /system/packages/gcc"; \
 	fi
-	@rm -f $(BUILD)/readme.tmp
-	@echo "disk: $(DISK) ready ($(DISK_SIZE_MB) MiB)"
+	$(DISKTOOL) put $(DISK) $(DEMO_BAP) /home/videos/demo.bap
+	@for video in $(wildcard $(VIDEOS_DIR)/*.bap $(VIDEOS_DIR)/*.BAP); do \
+	  name=$$(basename "$$video" | tr 'A-Z' 'a-z'); \
+	  $(DISKTOOL) put $(DISK) "$$video" "/home/videos/$$name" || exit 1; \
+	  echo "disk: packaged video $$name"; \
+	done
+	@echo "disk: $(DISK) ready ($(DISK_SIZE_MB) MiB, $$($(DISKTOOL) format $(DISK)))"
 
 # The homebrew demo: an original 1-bit video and chiptune, generated by a C
 # program rather than stored, so the tree carries no video at all.
@@ -264,7 +300,7 @@ debug: $(ISO) $(DISK)
 test: $(ISO_TEST) $(DISK)
 	@scripts/run-tests.sh
 
-# Filesystem: type at the shell, then read the same disk back with mtools.
+# Filesystem: type at the shell, then read the same disk back on the host.
 test-fs: $(ISO) $(DISK)
 	@scripts/run-fs-test.sh
 
@@ -279,7 +315,7 @@ test-cc: $(ISO) $(DISK)
 # Linux programs: a musl C test and Lua 5.4, run from the shell. Builds them
 # first, which fetches musl and Lua the first time.
 test-lua: lx-apps $(ISO) $(DISK)
-	mcopy -o -i $(DISK) $(LX_DIR)/*.nxf ::/bin/
+	$(DISKTOOL) put $(DISK) $(LX_DIR)/*.nxf /system/commands/
 	@scripts/run-lua-test.sh
 
 # The network stack, without curl in the way: DHCP, a TCP fetch from a server on
@@ -290,16 +326,24 @@ test-net: $(ISO) $(DISK)
 # curl, built from upstream source: fetch a file over TCP, save it to the disk,
 # read it back, then fetch a page from the internet.
 test-curl: curl $(ISO) $(DISK)
-	mcopy -o -i $(DISK) $(LX_DIR)/curl.nxf ::/bin/
+	$(DISKTOOL) put $(DISK) $(LX_DIR)/curl.nxf /system/commands/
 	@scripts/run-curl-test.sh
 
 # kirc, built from upstream source: register with an IRC server on the host,
 # join a channel, send a message, read the server's lines back, and quit.
 test-kirc: kirc $(ISO) $(DISK)
-	mcopy -o -i $(DISK) $(LX_DIR)/kirc.nxf ::/bin/
+	$(DISKTOOL) put $(DISK) $(LX_DIR)/kirc.nxf /system/commands/
 	@scripts/run-kirc-test.sh
 
-# The text editor: type, save, and read the file back with mtools.
+# GCC on NodeOS: compile a C program from the disk and run it, then compile
+# two files separately and link them. Builds GCC first (`make gcc`).
+test-gcc: gcc $(ISO) $(DISK)
+	$(DISKTOOL) put $(DISK) "$(GCC_TREE)" /system/packages/
+	$(DISKTOOL) put $(DISK) "$(BUILD)/gcc/disk/gcc.nxf" /system/commands/gcc.nxf
+	$(DISKTOOL) put $(DISK) user/gcc/tests/sieve.c user/gcc/tests/main.c user/gcc/tests/util.c /home/examples/
+	@scripts/run-gcc-test.sh
+
+# The text editor: type, save, and read the file back on the host.
 test-edit: $(ISO) $(DISK)
 	@scripts/run-edit-test.sh
 
@@ -332,6 +376,11 @@ test-shell-parser:
 	@mkdir -p $(BUILD)
 	rustc --edition=2021 --test user/shell/src/syntax.rs -o $(BUILD)/shell-parser-test
 	@$(BUILD)/shell-parser-test
+
+# NodeFS on the host: the format, the tree, crash consistency at every write
+# of a commit, and a random workload checked against a model.
+test-nodefs:
+	cd nodefs && cargo test --release
 
 test-fat-read:
 	@mkdir -p $(BUILD)
@@ -401,10 +450,12 @@ help:
 	  '  make lx-apps       Build the Linux programs (musl + liblx) into build/lx' \
 	  '  make curl          Build curl from upstream source into build/lx' \
 	  '  make kirc          Build kirc from upstream source into build/lx' \
+	  '  make gcc           Build GCC and binutils for NodeOS into build/gcc' \
 	  '  make demo-video    Generate the homebrew demo video (build/videos/DEMO.BAP)' \
 	  '  make test-net      Check the network stack: DHCP, TCP, DNS' \
 	  '  make test-curl     Run curl against the host and the internet' \
 	  '  make test-kirc     Run kirc against an IRC server on the host' \
+	  '  make test-gcc      Compile, link and run C programs with GCC on NodeOS' \
 	  '  make test-edit     Edit and save a file with the editor' \
 	  '  make test-audio    Check sound using QEMU'"'"'s wav backend' \
 	  '  make test-video    Play the demo video and check picture and sound' \
@@ -413,6 +464,7 @@ help:
 	  '  make test-shell-features  Check variables, &&/||, redirection, file commands' \
 	  '  make test-editor   Check the editor buffer and highlighting on the host' \
 	  '  make test-fat-read Check batched and fragmented disk reads' \
+	  '  make test-nodefs   Check NodeFS on the host, crashes included' \
 	  '  make test-terminal Check cursor and bounded scrollback state' \
 	  '  make test-doom-libc  Run the Doom mini-libc host test' \
 	  '  make test-stress    Boot once per hostile-userspace case (tests/stress)' \
@@ -421,4 +473,4 @@ help:
 	  '  make clean         Remove build artifacts' \
 	  '' \
 	  'Overrides: PROFILE=debug QEMU_MEM=1G QEMU_ACCEL="-accel tcg" DOOM_WAD=/path/to/doom.wad' \
-	  '           DISK_SIZE_MB=128 AUDIODEV=none'
+	  '           DISK_SIZE_MB=512 AUDIODEV=none'

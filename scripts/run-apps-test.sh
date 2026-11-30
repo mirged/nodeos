@@ -30,9 +30,9 @@ run_app() {
     sleep 1
 }
 
-run_app "run /bin/sysinfo.nxf" "sysinfo: done" "sysinfo completed"
-run_app "run /bin/tree.nxf"    "tree: [0-9]* director" "tree walked the filesystem"
-run_app "run /bin/bench.nxf"   "bench: done" "bench completed"
+run_app "run /system/commands/sysinfo.nxf" "sysinfo: done" "sysinfo completed"
+run_app "run /system/commands/tree.nxf"    "tree: [0-9]* director" "tree walked the filesystem"
+run_app "run /system/commands/bench.nxf"   "bench: done" "bench completed"
 
 if plain_log | grep -q "CORRUPT"; then
     echo "run-apps-test: FAIL -- a memory object read back corrupt" >&2

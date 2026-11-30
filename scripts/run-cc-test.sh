@@ -20,8 +20,8 @@ require_files "${ISO}" "${DISK}"
 boot_guest
 wait_for_mount 20
 
-type_line "run /bin/cc.nxf /tests/hello.c"
-if ! wait_for_log "cc: /tests/hello.c exited with 0" 60; then
+type_line "run /system/commands/cc.nxf /home/examples/hello.c"
+if ! wait_for_log "cc: /home/examples/hello.c exited with 0" 60; then
     echo "run-cc-test: FAIL -- cc did not finish" >&2
     plain_log | grep -E "cc:|run:|panic" | tail -20 >&2
     exit 1

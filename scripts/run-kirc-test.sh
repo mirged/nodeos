@@ -41,7 +41,7 @@ wait_for_server() {
 }
 
 echo "${NAME}: kirc -s 10.0.2.2 -p ${IRC_PORT} probe"
-type_line "run /bin/kirc.nxf -s 10.0.2.2 -p ${IRC_PORT} probe"
+type_line "run /system/commands/kirc.nxf -s 10.0.2.2 -p ${IRC_PORT} probe"
 if ! wait_for_server "USER probe" 60; then
     echo "${NAME}: FAIL -- kirc did not register with the server" >&2
     plain_log | tail -30 >&2

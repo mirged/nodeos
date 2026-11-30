@@ -12,3 +12,5 @@ bench = false
 [dependencies]
 libnode = { workspace = true }
 nodeos-abi = { workspace = true }
+# The NodeOS filesystem itself, shared with the host tool (tools/nodefs).
+nodefs = { path = "../../nodefs" }

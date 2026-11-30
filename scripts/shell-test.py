@@ -12,6 +12,7 @@ import tempfile
 import time
 ROOT=Path(__file__).resolve().parents[1]
 BUILD=ROOT/'build'
+DISK_TOOL=ROOT/'scripts'/'disk'
 class Monitor:
     def __init__(self,path,proc):
         deadline=time.monotonic()+15
@@ -45,13 +46,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix='nodeos-shell-')as temp:
         temp=Path(temp);disk=temp/'disk.img';shutil.copyfile(BUILD/'disk.img',disk)
         script=temp/'SHELL.NSH'
-        script.write_text('# quotes, copy protection, scripts and path normalization\nwrite /QUOTE.TXT "alpha beta\\nsecond line\\n"\ncp /QUOTE.TXT /COPY.TXT\nappend /COPY.TXT "end\\n"\ncp /QUOTE.TXT /COPY.TXT\ncp /COPY.TXT /copy.txt\ngrep "second line" /COPY.TXT\ncd /docs; cd ..\ncp /TESTS/BIG.BIN /BIG.BIN\ngrep needle /TESTS/WIDE.TXT\nwrite /DONE.TXT "script complete"\n')
-        subprocess.run(['mcopy','-o','-i',str(disk),str(script),'::/TESTS/SHELL.NSH'],check=True)
+        script.write_text('# quotes, copy protection, scripts and path normalization\nwrite /tmp/quote.txt "alpha beta\\nsecond line\\n"\ncp /tmp/quote.txt /tmp/copy.txt\nappend /tmp/copy.txt "end\\n"\ncp /tmp/quote.txt /tmp/copy.txt\ncp /tmp/copy.txt /tmp/COPY.TXT\ngrep "second line" /tmp/copy.txt\ncd /system/docs; cd ..\ncp /tmp/big.bin /tmp/big-copy.bin\ngrep needle /tmp/wide.txt\nwrite /tmp/done.txt "script complete"\n')
+        subprocess.run([str(DISK_TOOL),'put',str(disk),str(script),'/tmp/shell.nsh'],check=True)
         long=temp/'LONG.TXT';long.write_text(''.join(f'line {i:04d}\n' for i in range(300)))
-        subprocess.run(['mcopy','-o','-i',str(disk),str(long),'::/TESTS/LONG.TXT'],check=True)
+        subprocess.run([str(DISK_TOOL),'put',str(disk),str(long),'/tmp/long.txt'],check=True)
         binary=temp/'BIG.BIN';binary.write_bytes(bytes(range(256))*400)
         wide=temp/'WIDE.TXT';wide.write_text('a'*16000+' needle\n')
-        for fixture in (binary,wide):subprocess.run(['mcopy','-o','-i',str(disk),str(fixture),'::/TESTS/'+fixture.name],check=True)
+        for fixture in (binary,wide):subprocess.run([str(DISK_TOOL),'put',str(disk),str(fixture),'/tmp/'+fixture.name.lower()],check=True)
         with (BUILD/'shell-qemu.log').open('wb')as errors:
             proc=subprocess.Popen(['qemu-system-x86_64','-machine','q35','-cpu','qemu64','-m','512M','-boot','d','-no-reboot','-display','none','-cdrom',str(BUILD/'nodeos.iso'),'-drive',f'file={disk},if=virtio,format=raw','-audiodev','none,id=snd0','-device','AC97,audiodev=snd0','-serial',f'file:{log}','-qmp',f'unix:{temp}/qmp.sock,server=on,wait=off'],stdout=errors,stderr=subprocess.STDOUT)
             try:
@@ -67,9 +68,9 @@ def main():
                     wait('shell: ready (fullscreen)')
                     mon.hmp(f'screendump {BUILD}/shell-boot.ppm')
                     assert 'desktop' not in log.read_text().lower()
-                    mon.line('echo pipeline works | grep works > /PIPE.TXT')
+                    mon.line('echo pipeline works | grep works > /tmp/pipe.txt')
                     wait('shell: command complete: pipeline (status 0)')
-                    mon.line('sysinfo | cat > /PIPEAPP.TXT')
+                    mon.line('sysinfo | cat > /tmp/pipeapp.txt')
                     wait('shell: command complete: pipeline (status 0)')
                     mon.line('help')
                     time.sleep(.3);mon.hmp(f'screendump {BUILD}/shell-help.ppm')
@@ -79,19 +80,19 @@ def main():
                         wait('shell: command complete: font',after=marker)
                         mon.hmp(f'screendump {BUILD}/shell-font-{size}.ppm')
                     mon.line('clear')
-                    mon.line('source /tests/shell.nsh')
+                    mon.line('source /tmp/shell.nsh')
                     wait('shell: source completed (11 commands)')
                     wait('shell: grep matched 1 line(s)')
-                    mon.type('write /EDIT.TXT wrong');mon.key('ctrl-w');mon.line('right')
-                    mon.type('write /KEY.TXT ab');mon.key('left');mon.key('delete');mon.line('z')
-                    mon.line('write /BAD.TXT forbidden; echo "')
+                    mon.type('write /tmp/edit.txt wrong');mon.key('ctrl-w');mon.line('right')
+                    mon.type('write /tmp/key.txt ab');mon.key('left');mon.key('delete');mon.line('z')
+                    mon.line('write /tmp/bad.txt forbidden; echo "')
                     wait('shell: syntax rejected')
-                    mon.type('write /WORD.TXT ab');mon.key('ctrl-left');mon.key('ctrl-d');mon.key('ctrl-right');mon.line('c')
+                    mon.type('write /tmp/word.txt ab');mon.key('ctrl-left');mon.key('ctrl-d');mon.key('ctrl-right');mon.line('c')
 
-                    mon.line('more /tests/long.txt');wait('shell: pager waiting')
+                    mon.line('more /tmp/long.txt');wait('shell: pager waiting')
                     mon.key('q')
-                    mon.line('sysinfo');wait('shell: completed /bin/sysinfo.nxf')
-                    mon.line('tree /tests');wait('shell: completed /bin/tree.nxf')
+                    mon.line('sysinfo');wait('shell: completed /system/commands/sysinfo.nxf')
+                    mon.line('tree /home');wait('shell: completed /system/commands/tree.nxf')
                     mon.line('clear; ls /bin')
                     time.sleep(.3);mon.hmp(f'screendump {BUILD}/shell-listing.ppm')
                     mon.line('help cp')
@@ -113,25 +114,25 @@ def main():
                     print(f'shell-test: Doom WAD read {re.search(r"IWAD mapped, .* in (\d+) ms",text).group(1)} ms',flush=True)
                     wait('ST_Init: Init status bar.')
                     time.sleep(.3);mon.hmp(f'screendump {BUILD}/shell-doom.ppm')
-                    mon.key('scroll_lock-q');wait('shell: completed /bin/doom.nxf')
+                    mon.key('scroll_lock-q');wait('shell: completed /system/commands/doom.nxf')
                     marker=len(log.read_text(errors='replace'))
-                    mon.line('write /AFTER.TXT returned')
+                    mon.line('write /tmp/after.txt returned')
                     wait('shell: command complete: write',after=marker)
                     time.sleep(.1);mon.hmp(f'screendump {BUILD}/shell-restored.ppm')
             finally:
                 proc.terminate();proc.wait(timeout=15)
-        def read(path):return subprocess.check_output(['mtype','-i',str(disk),'::/'+path]).decode()
-        assert read('QUOTE.TXT')=='alpha beta\nsecond line\n'
-        assert read('COPY.TXT')=='alpha beta\nsecond line\nend\n'
-        assert subprocess.check_output(['mtype','-i',str(disk),'::/BIG.BIN'])==binary.read_bytes()
-        assert read('DONE.TXT')=='script complete'
-        assert read('PIPE.TXT')=='1:pipeline works\n'
-        assert 'sysinfo: NodeOS system report' in read('PIPEAPP.TXT')
-        assert read('EDIT.TXT')=='right'
-        assert read('KEY.TXT')=='az'
-        assert read('WORD.TXT')=='bc'
-        assert read('AFTER.TXT')=='returned'
-        assert subprocess.run(['mdir','-i',str(disk),'::/BAD.TXT'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode!=0
+        def read(name):return subprocess.check_output([str(DISK_TOOL),'cat',str(disk),'/tmp/'+name]).decode()
+        assert read('quote.txt')=='alpha beta\nsecond line\n'
+        assert read('copy.txt')=='alpha beta\nsecond line\nend\n'
+        assert subprocess.check_output([str(DISK_TOOL),'cat',str(disk),'/tmp/big-copy.bin'])==binary.read_bytes()
+        assert read('done.txt')=='script complete'
+        assert read('pipe.txt')=='1:pipeline works\n'
+        assert 'sysinfo: NodeOS system report' in read('pipeapp.txt')
+        assert read('edit.txt')=='right'
+        assert read('key.txt')=='az'
+        assert read('word.txt')=='bc'
+        assert read('after.txt')=='returned'
+        assert subprocess.run([str(DISK_TOOL),'exists',str(disk),'/tmp/bad.txt']).returncode!=0
         assert (BUILD/'shell-workflows.ppm').read_bytes()!=(BUILD/'shell-scrollback.ppm').read_bytes()
         print('shell-test: PASS (pipelines, quotes, scripts, copy protection, grep, editing, pager, scrollback, foreground apps, Doom return)',flush=True)
 if __name__=='__main__':main()

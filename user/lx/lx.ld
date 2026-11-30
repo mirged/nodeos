@@ -52,6 +52,10 @@ SECTIONS
 
     .data ALIGN(4096) : {
         __data_start = .;
+        /* What crtbegin.o defines and C++ passes to __cxa_atexit to say
+         * "this executable"; there are no crt files here, and no shared
+         * objects for it to be told apart from. */
+        PROVIDE_HIDDEN(__dso_handle = .);
         *(.data .data.*)
         *(.data.rel.ro .data.rel.ro.*)
         *(.got .got.plt)

@@ -39,6 +39,7 @@ extern crate alloc;
 
 mod fat;
 mod virtio;
+mod volume;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -51,8 +52,8 @@ use libnode::device::Device;
 use libnode::wait::wait_any;
 use libnode::{println, Channel, Env, Error, Message};
 
-use fat::{Entry, Fat, Flavour, ATTR_DIRECTORY};
 use virtio::VirtioBlk;
+use volume::{Node, Volume};
 
 libnode::main! {
     fn main(env: Env) -> i32 {
@@ -74,11 +75,11 @@ struct Open {
     id: u64,
     /// Which client's table this belongs to.
     client: usize,
-    entry: Entry,
+    node: Node,
 }
 
 struct Service {
-    fat: Fat,
+    volume: Volume,
     clients: Vec<Channel>,
     open: Vec<Open>,
     next_id: u64,
@@ -116,23 +117,16 @@ fn run(mut env: Env) -> i32 {
     };
     println!("fs: virtio disk with {} sectors ({} MiB)", disk.capacity(), disk.capacity() / 2048);
 
-    let fat = match Fat::mount(disk) {
-        Ok(fat) => fat,
+    let volume = match Volume::mount(disk) {
+        Ok(volume) => volume,
         Err(error) => {
             println!("fs: no filesystem on the disk ({error:?}); exiting");
             return 1;
         }
     };
-    println!(
-        "fs: {} mounted, {} byte clusters",
-        match fat.flavour() {
-            Flavour::Fat16 => "FAT16",
-            Flavour::Fat32 => "FAT32",
-        },
-        fat.cluster_bytes()
-    );
+    println!("fs: {} mounted, {} byte blocks", volume.name(), volume.block_size());
 
-    let mut service = Service { fat, clients: Vec::new(), open: Vec::new(), next_id: 1 };
+    let mut service = Service { volume, clients: Vec::new(), open: Vec::new(), next_id: 1 };
     serve(&mut service, &bootstrap);
     0
 }
@@ -145,7 +139,21 @@ fn serve(service: &mut Service, bootstrap: &Channel) {
             items.push((client.handle().raw(), Signals::READABLE.or(Signals::PEER_CLOSED)));
         }
 
-        let Ok((index, observed)) = wait_any(&items, 0) else { continue };
+        // With changes not yet durable, wait only so long: a commit happens
+        // once the service has been idle for COMMIT_IDLE_NS, so a burst of
+        // writes is one commit and a crash loses at most that much.
+        let deadline = if service.volume.is_dirty() { libnode::clock_ns() + COMMIT_IDLE_NS } else { 0 };
+        let (index, observed) = match wait_any(&items, deadline) {
+            Ok(ready) => ready,
+            Err(Error::TimedOut) => {
+                commit(service);
+                continue;
+            }
+            Err(error) => {
+                println!("fs: wait failed ({error:?})");
+                continue;
+            }
+        };
         if index == 0 {
             accept_client(service, bootstrap);
             continue;
@@ -161,6 +169,19 @@ fn serve(service: &mut Service, bootstrap: &Channel) {
         } else if observed.contains(Signals::PEER_CLOSED) {
             disconnect(service, client);
         }
+    }
+}
+
+/// How long the service waits, with uncommitted changes, before committing.
+const COMMIT_IDLE_NS: u64 = 50_000_000;
+
+fn commit(service: &mut Service) {
+    if !service.volume.is_dirty() {
+        return;
+    }
+    match service.volume.sync() {
+        Ok(()) => println!("fs: committed"),
+        Err(error) => println!("fs: commit failed ({error:?})"),
     }
 }
 
@@ -188,6 +209,8 @@ fn disconnect(service: &mut Service, client: usize) {
     }
     service.clients.remove(client);
     println!("fs: client disconnected");
+    // A program that exits has written everything it will write.
+    commit(service);
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +230,13 @@ fn handle_request(service: &mut Service, client: usize, message: Message) {
         proto::FS_LIST => list(service, client, message),
         proto::FS_UNLINK => unlink(service, client, message),
         proto::FS_STATFS => statfs(service, client, message),
+        proto::FS_RENAME => rename(service, client, message),
+        proto::FS_SYNC => {
+            match service.volume.sync() {
+                Ok(()) => succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_SYNC))),
+                Err(error) => fail(service, client, &message, error),
+            }
+        }
         other => {
             println!("fs: unknown request kind {other:#x}");
             fail(service, client, &message, Error::InvalidArgument);
@@ -219,8 +249,8 @@ fn open(service: &mut Service, client: usize, message: Message) {
         fail(service, client, &message, Error::InvalidArgument);
         return;
     };
-    let entry = match service.fat.lookup(&path) {
-        Ok(entry) => entry,
+    let info = match service.volume.lookup(&path, false) {
+        Ok(info) => info,
         Err(error) => return fail(service, client, &message, error),
     };
 
@@ -228,11 +258,11 @@ fn open(service: &mut Service, client: usize, message: Message) {
     service.next_id += 1;
     let reply = proto::Encoded::new(proto::FsOpenReply {
         node: id,
-        size: entry.size as u64,
-        kind: if entry.is_dir() { fs_kind::DIRECTORY } else { fs_kind::FILE },
+        size: info.size,
+        kind: if info.directory { fs_kind::DIRECTORY } else { fs_kind::FILE },
         _reserved: 0,
     });
-    service.open.push(Open { id, client, entry });
+    service.open.push(Open { id, client, node: info.node });
     succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_OPEN)).with_payload(reply.bytes()));
 }
 
@@ -243,24 +273,17 @@ fn create(service: &mut Service, client: usize, message: Message, directory: boo
     };
     // Creating over an existing file truncates it, which is what every caller
     // of "create" means and saves them an FS_TRUNCATE round trip.
-    let result = match service.fat.lookup(&path) {
-        Ok(mut existing) if !directory && !existing.is_dir() => {
-            service.fat.truncate(&mut existing, 0).map(|()| existing)
-        }
-        Ok(_) => Err(Error::AlreadyExists),
-        Err(_) => service.fat.create(&path, directory),
-    };
-    match result {
-        Ok(entry) => {
+    match service.volume.create(&path, directory) {
+        Ok(info) => {
             let id = service.next_id;
             service.next_id += 1;
             let reply = proto::Encoded::new(proto::FsOpenReply {
                 node: id,
-                size: entry.size as u64,
+                size: info.size,
                 kind: if directory { fs_kind::DIRECTORY } else { fs_kind::FILE },
                 _reserved: 0,
             });
-            service.open.push(Open { id, client, entry });
+            service.open.push(Open { id, client, node: info.node });
             succeed(
                 service,
                 client,
@@ -281,9 +304,9 @@ fn read(service: &mut Service, client: usize, message: Message) {
         fail(service, client, &message, Error::BadHandle);
         return;
     };
-    let entry = service.open[index].entry.clone();
+    let node = service.open[index].node.clone();
     let length = (request.length as usize).min(MAX_IO);
-    match service.fat.read(&entry, request.offset, length) {
+    match service.volume.read(&node, request.offset, length) {
         Ok(bytes) => succeed(
             service,
             client,
@@ -308,13 +331,13 @@ fn write(service: &mut Service, client: usize, message: Message) {
     let length = (header.length as usize).min(available).min(MAX_IO);
     let data: Vec<u8> = message.payload[start..start + length].to_vec();
 
-    let mut entry = service.open[index].entry.clone();
-    match service.fat.write(&mut entry, header.offset, &data) {
+    let mut node = service.open[index].node.clone();
+    match service.volume.write(&mut node, header.offset, &data) {
         Ok(written) => {
-            // The entry's size and first cluster may both have changed; the
+            // A FAT entry's size and first cluster may both have changed; the
             // open table has to learn about it or the next read through this
             // node would stop at the old length.
-            service.open[index].entry = entry;
+            service.open[index].node = node;
             let reply = proto::Encoded::new(proto::FsWriteHeader {
                 node: header.node,
                 offset: header.offset,
@@ -341,10 +364,10 @@ fn truncate(service: &mut Service, client: usize, message: Message) {
         fail(service, client, &message, Error::BadHandle);
         return;
     };
-    let mut entry = service.open[index].entry.clone();
-    match service.fat.truncate(&mut entry, request.length) {
+    let mut node = service.open[index].node.clone();
+    match service.volume.truncate(&mut node, request.length) {
         Ok(()) => {
-            service.open[index].entry = entry;
+            service.open[index].node = node;
             succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_TRUNCATE)));
         }
         Err(error) => fail(service, client, &message, error),
@@ -365,25 +388,17 @@ fn stat(service: &mut Service, client: usize, message: Message) {
         fail(service, client, &message, Error::InvalidArgument);
         return;
     };
-    let entry = match service.fat.lookup(&path) {
-        Ok(entry) => entry,
+    let info = match service.volume.lookup(&path, true) {
+        Ok(info) => info,
         Err(error) => return fail(service, client, &message, error),
     };
-    let entries = if entry.is_dir() {
-        service.fat.list(entry.as_dir(service.fat.flavour())).map(|list| list.len()).unwrap_or(0)
-    } else {
-        0
-    };
     let stat = proto::Encoded::new(proto::FsStat {
-        node: entry.cluster as u64,
-        size: entry.size as u64,
-        entries: entries as u32,
-        kind: if entry.is_dir() { fs_kind::DIRECTORY } else { fs_kind::FILE },
-        // FAT records wall-clock timestamps and NodeOS has no wall clock to
-        // compare them against, so these stay zero rather than reporting an
-        // uptime as a creation date.
-        created_ns: 0,
-        modified_ns: 0,
+        node: info.id,
+        size: info.size,
+        entries: info.entries,
+        kind: if info.directory { fs_kind::DIRECTORY } else { fs_kind::FILE },
+        created_ns: info.created_ns,
+        modified_ns: info.modified_ns,
     });
     succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_STAT)).with_payload(stat.bytes()));
 }
@@ -393,14 +408,7 @@ fn list(service: &mut Service, client: usize, message: Message) {
         fail(service, client, &message, Error::InvalidArgument);
         return;
     };
-    let entry = match service.fat.lookup(&path) {
-        Ok(entry) => entry,
-        Err(error) => return fail(service, client, &message, error),
-    };
-    if !entry.is_dir() {
-        return fail(service, client, &message, Error::InvalidArgument);
-    }
-    let listing = match service.fat.list(entry.as_dir(service.fat.flavour())) {
+    let listing = match service.volume.list(&path) {
         Ok(listing) => listing,
         Err(error) => return fail(service, client, &message, error),
     };
@@ -411,15 +419,12 @@ fn list(service: &mut Service, client: usize, message: Message) {
     // `ls` does not have to stat every entry it just listed.
     let mut payload = Vec::new();
     for item in listing {
-        if item.name == "." || item.name == ".." {
-            continue;
-        }
         payload.extend_from_slice(item.name.as_bytes());
         payload.push(b'\t');
-        payload.push(if item.attr & ATTR_DIRECTORY != 0 { b'd' } else { b'f' });
+        payload.push(if item.directory { b'd' } else { b'f' });
         payload.push(b'\t');
         let mut number = alloc::string::String::new();
-        write_number(&mut number, item.size as u64);
+        write_number(&mut number, item.size);
         payload.extend_from_slice(number.as_bytes());
         payload.push(0);
     }
@@ -431,27 +436,38 @@ fn unlink(service: &mut Service, client: usize, message: Message) {
         fail(service, client, &message, Error::InvalidArgument);
         return;
     };
-    match service.fat.unlink(&path) {
+    match service.volume.unlink(&path) {
         Ok(()) => succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_UNLINK))),
         Err(error) => fail(service, client, &message, error),
     }
 }
 
 fn statfs(service: &mut Service, client: usize, message: Message) {
-    let (total, free, requests) = service.fat.usage().unwrap_or((0, 0, 0));
-    let kind = match service.fat.flavour() {
-        Flavour::Fat16 => u64::from_le_bytes(*b"FAT16\0\0\0"),
-        Flavour::Fat32 => u64::from_le_bytes(*b"FAT32\0\0\0"),
-    };
+    let (total, free, requests) = service.volume.usage();
+    let mut tag = [0u8; 8];
+    let name = service.volume.name().as_bytes();
+    tag[..name.len().min(8)].copy_from_slice(&name[..name.len().min(8)]);
+    let kind = u64::from_le_bytes(tag);
     let stat = proto::Encoded::new(proto::FsStatFs {
         nodes: service.open.iter().filter(|open| open.client == client).count() as u64,
         bytes: total,
         free,
         requests,
-        block_size: service.fat.cluster_bytes() as u64,
+        block_size: service.volume.block_size(),
         kind,
     });
     succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_STATFS)).with_payload(stat.bytes()));
+}
+
+fn rename(service: &mut Service, client: usize, message: Message) {
+    let paths = core::str::from_utf8(&message.payload).ok().and_then(|text| text.split_once('\0'));
+    let Some((from, to)) = paths else {
+        return fail(service, client, &message, Error::InvalidArgument);
+    };
+    match service.volume.rename(from.trim(), to.trim_end_matches('\0').trim()) {
+        Ok(()) => succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_RENAME))),
+        Err(error) => fail(service, client, &message, error),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -210,7 +210,7 @@ starts a Linux binary on the host. Things it cannot check from a compile get the
 conservative answer.
 
 The result is an ordinary static Linux ELF, which `nxfpack` packs as
-`/bin/curl.nxf` with the session's capabilities. `make` puts it on the disk once
+`/system/commands/curl.nxf` with the session's capabilities. `make` puts it on the disk once
 it exists; it is not part of `make lx-apps` because it is a large download and a
 long build.
 

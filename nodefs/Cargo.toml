@@ -1,0 +1,14 @@
+[package]
+name = "nodefs"
+version = "0.1.0"
+edition = "2021"
+
+# The NodeOS filesystem: the on-disk format and everything that reads and
+# writes it. `no_std` with `alloc`, so the fs service (user/fs) and the host
+# tool (tools/nodefs) build the same code. See docs/FILESYSTEM.md.
+[lib]
+bench = false
+
+# Its own workspace: user/fs and tools/nodefs build it as a path dependency,
+# and its tests run on the host (`make test-nodefs`).
+[workspace]

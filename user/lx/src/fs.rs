@@ -179,7 +179,18 @@ fn fs_read(node: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
             length: want as u32,
             _reserved: 0,
         });
-        let got = call(files(), proto::FS_READ, &[request.bytes()], &mut out[done..done + want])?;
+        // `call` reads a reply buffer under four bytes as "no payload wanted"
+        // (an error status needs four), so a 1-3 byte read -- which musl's
+        // stdio makes all the time, as the first part of a `readv` -- goes
+        // through a buffer of four and is copied out.
+        let got = if want < 4 {
+            let mut small = [0u8; 4];
+            let got = call(files(), proto::FS_READ, &[request.bytes()], &mut small)?.min(want);
+            out[done..done + got].copy_from_slice(&small[..got]);
+            got
+        } else {
+            call(files(), proto::FS_READ, &[request.bytes()], &mut out[done..done + want])?
+        };
         done += got;
         if got < want {
             break;
@@ -248,12 +259,30 @@ struct MemFile {
     offset: usize,
 }
 
+/// One end of a pipe. Both ends live in this process: a pipe exists so that
+/// `posix_spawn` can report an `execve` failure from its child back to the
+/// caller, and the "child" runs in this address space until it execs
+/// (`spawn.rs`). Nothing is passed to another process through one, so a read
+/// that would have to wait for a writer cannot ever be satisfied, and it
+/// reports `EAGAIN` instead of blocking forever.
+struct PipeEnd {
+    pipe: Arc<SpinLock<Pipe>>,
+    write: bool,
+}
+
+struct Pipe {
+    data: alloc::collections::VecDeque<u8>,
+    writer_open: bool,
+    reader_open: bool,
+}
+
 enum Object {
     Tty(Tty),
     File(File),
     Dir(Dir),
     Socket(crate::net::Socket),
     Mem(MemFile),
+    Pipe(PipeEnd),
 }
 
 impl Drop for Object {
@@ -262,6 +291,14 @@ impl Drop for Object {
             Object::File(file) => fs_close(file.node),
             Object::Dir(dir) => fs_close(dir.node),
             Object::Socket(socket) => crate::net::close(socket),
+            Object::Pipe(end) => {
+                let mut pipe = end.pipe.lock();
+                if end.write {
+                    pipe.writer_open = false;
+                } else {
+                    pipe.reader_open = false;
+                }
+            }
             Object::Tty(_) | Object::Mem(_) => {}
         }
     }
@@ -484,6 +521,18 @@ pub unsafe fn read(fd: i32, buf: *mut u8, len: usize) -> i64 {
         Object::Tty(_) => -EBADF,
         Object::Dir(_) => -EISDIR,
         Object::Socket(socket) => crate::net::recv(socket, out, None),
+        Object::Pipe(end) if end.write => -EBADF,
+        Object::Pipe(end) => {
+            let mut pipe = end.pipe.lock();
+            if pipe.data.is_empty() {
+                return if pipe.writer_open { -EAGAIN } else { 0 };
+            }
+            let got = pipe.data.len().min(out.len());
+            for (slot, byte) in out.iter_mut().zip(pipe.data.drain(..got)) {
+                *slot = byte;
+            }
+            got as i64
+        }
         Object::Mem(mem) => {
             let available = mem.content.len().saturating_sub(mem.offset);
             let got = available.min(out.len());
@@ -529,6 +578,15 @@ pub unsafe fn write(fd: i32, buf: *const u8, len: usize) -> i64 {
         Object::Dir(_) => -EISDIR,
         Object::Socket(socket) => crate::net::send(socket, data, None),
         Object::Mem(_) => -EACCES,
+        Object::Pipe(end) if !end.write => -EBADF,
+        Object::Pipe(end) => {
+            let mut pipe = end.pipe.lock();
+            if !pipe.reader_open {
+                return -EPIPE;
+            }
+            pipe.data.extend(data.iter().copied());
+            data.len() as i64
+        }
         Object::File(file) => {
             if file.flags & O_ACCMODE == O_RDONLY {
                 return -EBADF;
@@ -1214,12 +1272,15 @@ pub fn fcntl(fd: i32, command: i32, arg: i64) -> i64 {
     };
     match command {
         F_DUPFD | F_DUPFD_CLOEXEC => install_at_least(entry, arg.max(0) as usize),
-        // There is no exec yet, so close-on-exec has nothing to act on.
+        // A program started by `execve` inherits no descriptors beyond the
+        // console (`spawn.rs`), so every descriptor is in effect close-on-exec
+        // and there is no flag to keep.
         F_GETFD | F_SETFD => 0,
         F_GETFL => match &*entry.lock() {
             Object::File(file) => file.flags as i64,
             Object::Socket(socket) => (socket.flags | O_RDWR) as i64,
             Object::Mem(_) => O_RDONLY as i64,
+            Object::Pipe(end) => end.write as i64,
             Object::Tty(Tty::Input) | Object::Dir(_) => 0,
             Object::Tty(_) => 1,
         },
@@ -1412,6 +1473,12 @@ pub unsafe fn fstat(fd: i32, out: *mut u8) -> i64 {
             unsafe { fill_stat(out, 0, S_IFREG | 0o444, size, 0) };
             return 0;
         }
+        Object::Pipe(_) => {
+            const S_IFIFO: u32 = 0o010000;
+            // SAFETY: forwarded contract.
+            unsafe { fill_stat(out, 0, S_IFIFO | 0o600, 0, 0) };
+            return 0;
+        }
         Object::File(file) => file.path.clone(),
         Object::Dir(dir) => dir.path.clone(),
     };
@@ -1560,8 +1627,25 @@ pub unsafe fn renameat(old_dirfd: i32, old: *const u8, new_dirfd: i32, new: *con
         Ok(paths) => paths,
         Err(errno) => return -errno,
     };
-    match rename_by_copy(&old, &new) {
-        Ok(()) => 0,
+    if old == new {
+        return 0;
+    }
+    // The volume renames atomically if it can (NodeFS); FAT cannot, and
+    // answers ENOSYS, and then the file is copied and the old one removed.
+    match call(files(), proto::FS_RENAME, &[old.as_bytes(), b"\0", new.as_bytes()], &mut []) {
+        Ok(_) => 0,
+        Err(ENOSYS) => match rename_by_copy(&old, &new) {
+            Ok(()) => 0,
+            Err(errno) => -errno,
+        },
+        Err(errno) => -errno,
+    }
+}
+
+/// `fsync` and friends: ask the filesystem to make everything durable.
+pub fn sync() -> i64 {
+    match call(files(), proto::FS_SYNC, &[], &mut []) {
+        Ok(_) | Err(ENOSYS) => 0,
         Err(errno) => -errno,
     }
 }
@@ -1574,6 +1658,21 @@ fn rename_by_copy(old: &str, new: &str) -> Result<(), i64> {
     if source.kind == proto::fs_kind::DIRECTORY {
         fs_close(source.node);
         return Err(ENOSYS);
+    }
+    // rename replaces an existing file, as a linker writing over last
+    // build's output expects.
+    match fs_stat(new) {
+        Ok(stat) if stat.kind == proto::fs_kind::DIRECTORY => {
+            fs_close(source.node);
+            return Err(EISDIR);
+        }
+        Ok(_) => {
+            if let Err(errno) = call(files(), proto::FS_UNLINK, &[new.as_bytes()], &mut []) {
+                fs_close(source.node);
+                return Err(errno);
+            }
+        }
+        Err(_) => {}
     }
     let target = match fs_create(new, false) {
         Ok(target) => target,
@@ -1598,4 +1697,79 @@ fn rename_by_copy(old: &str, new: &str) -> Result<(), i64> {
     fs_close(target.node);
     result?;
     call(files(), proto::FS_UNLINK, &[old.as_bytes()], &mut []).map(|_| ())
+}
+
+// ---------------------------------------------------------------------------
+// Pipes, and the state a spawned child borrows (spawn.rs)
+// ---------------------------------------------------------------------------
+
+/// `pipe2`: two descriptors on one in-process buffer (see [`PipeEnd`]).
+pub unsafe fn pipe2(fds: *mut i32, _flags: i32) -> i64 {
+    let pipe = Arc::new(SpinLock::new(Pipe {
+        data: alloc::collections::VecDeque::new(),
+        writer_open: true,
+        reader_open: true,
+    }));
+    let end = |write| Arc::new(SpinLock::new(Object::Pipe(PipeEnd { pipe: pipe.clone(), write })));
+    let read = install_at_least(end(false), 0);
+    if read < 0 {
+        return read;
+    }
+    let write = install_at_least(end(true), 0);
+    if write < 0 {
+        close(read as i32);
+        return write;
+    }
+    // SAFETY: the Linux contract: `fds` points at two ints.
+    unsafe {
+        fds.write(read as i32);
+        fds.add(1).write(write as i32);
+    }
+    0
+}
+
+/// The descriptor table and working directory, as `clone(CLONE_VFORK)` found
+/// them: the parent's state, put back when the child execs or exits.
+pub struct Saved {
+    table: Vec<Option<Entry>>,
+    cwd: String,
+}
+
+/// Copy the parent's state. The child then works on the live table, so that
+/// its `close`, `dup2` and `chdir` do not reach the parent. Descriptors share
+/// their objects, as they would after a fork.
+pub fn save() -> Saved {
+    Saved { table: TABLE.lock().clone(), cwd: CWD.lock().clone() }
+}
+
+/// Put the parent's state back, dropping whatever the child had open.
+pub fn restore(saved: Saved) {
+    let child = core::mem::replace(&mut *TABLE.lock(), saved.table);
+    *CWD.lock() = saved.cwd;
+    drop(child);
+}
+
+/// Whether descriptor `fd` is still the console, as a child inherits it.
+pub fn is_console(fd: i32) -> bool {
+    get(fd).is_ok_and(|entry| matches!(&*entry.lock(), Object::Tty(_)))
+}
+
+/// The session's console and filesystem channels.
+pub fn session_channels() -> (u32, u32) {
+    (CONSOLE.load(Ordering::Relaxed), FILES.load(Ordering::Relaxed))
+}
+
+/// The working directory.
+pub fn cwd() -> String {
+    CWD.lock().clone()
+}
+
+/// `path` resolved against the working directory.
+pub fn absolute(path: &str) -> Result<String, i64> {
+    resolve(AT_FDCWD, path)
+}
+
+/// Whether `path` names an existing file (not a directory).
+pub fn is_file(path: &str) -> bool {
+    fs_stat(path).is_ok_and(|stat| stat.kind == proto::fs_kind::FILE)
 }

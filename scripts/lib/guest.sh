@@ -77,7 +77,7 @@ type_line() {
 }
 
 # The log carries colour escapes, and they sit *inside* the module tags:
-# `ESC[35m[/bin/init.nxf]ESC[0m init: ...`. A pattern that includes a tag -- the
+# `ESC[35m[/system/boot/init.nxf]ESC[0m init: ...`. A pattern that includes a tag -- the
 # only way to tell the shell's own output apart from a child it launched -- has
 # to be matched with the escapes taken out, or it silently never matches and
 # the test blames the guest.
@@ -101,7 +101,7 @@ wait_for_log() {
 wait_for_mount() {
     echo "${NAME}: booting ${ISO}"
     sleep "${BOOTWAIT}"
-    wait_for_log "fs: FAT16 mounted\|fs: FAT32 mounted" "$1" && return 0
+    wait_for_log "fs: [A-Za-z0-9]* mounted" "$1" && return 0
     echo "${NAME}: FAIL -- the filesystem service did not mount the disk" >&2
     [[ -s "${LOG}" ]] || echo "${NAME}: the serial log is empty; QEMU produced nothing at all" >&2
     tail -20 "${LOG}" >&2

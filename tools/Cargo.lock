@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "nodefs"
+version = "0.1.0"
+
+[[package]]
+name = "nodefs-tool"
+version = "0.1.0"
+dependencies = [
+ "nodefs",
+]
+
+[[package]]
 name = "nodeos-abi"
 version = "0.1.0"
 

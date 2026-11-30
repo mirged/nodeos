@@ -1,11 +1,11 @@
 # Doom on NodeOS
 
-Doom is an ordinary disk program launched by `doom` or `run /bin/doom.nxf`.
+Doom is an ordinary disk program launched by `doom` (`/system/commands/doom.nxf`).
 The shell stages its NXF into a memory object, creates a process and supplies
 console, filesystem, private display and audio channels. It waits for process
 termination before printing the next prompt.
 
-The game holds no device handles. It loads `/DOOM.WAD` through the filesystem,
+The game holds no device handles. It loads `/system/packages/doom/doom.wad`, its package (docs/LAYOUT.md), through the filesystem,
 maps it read-only, draws into a full-screen surface and commits frame damage to
 the display broker. Keyboard events carry ASCII and raw scancodes; the platform
 shim reconstructs the make/break stream Doom expects. Audio goes to the mixer.

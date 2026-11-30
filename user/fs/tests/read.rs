@@ -153,3 +153,33 @@ fn modifying_chain_invalidates_read_index() {
     assert_eq!(fs.read(&entry, 512, 1536).unwrap(), replacement);
     assert_eq!(fs.read(&entry, 0, 512).unwrap(), expected[..512]);
 }
+
+#[test]
+fn long_names_are_created_listed_and_removed() {
+    let (mut fs, _, _, _) = volume(&[2]);
+    let root = fs.root();
+    // Two names that differ after the alias's six-character basis, as GCC's
+    // temporaries do, so the aliases must be told apart by their ~N.
+    for name in ["ccAbCdEf.cdtor.c", "ccAbCdEg.cdtor.c", "two-objects"] {
+        let created = fs.create(&format!("/{name}"), false).unwrap();
+        let found = fs.lookup(&format!("/{name}")).unwrap();
+        assert_eq!((found.record_sector, found.record_offset), (created.record_sector, created.record_offset));
+    }
+    // The long names come back from a listing, and 8.3 names still work.
+    fs.create("/short.c", false).unwrap();
+    let names: Vec<String> = fs.list(root.as_dir(fat::Flavour::Fat16)).unwrap().into_iter().map(|l| l.name).collect();
+    for name in ["ccAbCdEf.cdtor.c", "ccAbCdEg.cdtor.c", "two-objects"] {
+        assert!(names.iter().any(|n| n == name), "{name} missing from {names:?}");
+    }
+    assert!(fs.lookup("/short.c").is_ok());
+    assert_eq!(fs.create("/ccAbCdEf.cdtor.c", false).unwrap_err(), Error::AlreadyExists);
+    // Removing one leaves no orphaned long-name entries behind it.
+    fs.unlink("/ccAbCdEf.cdtor.c").unwrap();
+    assert_eq!(fs.lookup("/ccAbCdEf.cdtor.c").unwrap_err(), Error::NotFound);
+    assert!(fs.lookup("/ccAbCdEg.cdtor.c").is_ok());
+    let names: Vec<String> = fs.list(root.as_dir(fat::Flavour::Fat16)).unwrap().into_iter().map(|l| l.name).collect();
+    assert!(!names.iter().any(|n| n.contains("cdtor") && n != "ccAbCdEg.cdtor.c"), "{names:?}");
+    // Names this filesystem cannot write are refused, not mangled.
+    assert_eq!(fs.create("/bad:name.c", false).unwrap_err(), Error::InvalidArgument);
+    assert_eq!(fs.create(&format!("/{}", "x".repeat(200)), false).unwrap_err(), Error::InvalidArgument);
+}

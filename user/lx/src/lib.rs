@@ -30,6 +30,7 @@ mod errno;
 mod fs;
 mod mm;
 mod net;
+mod spawn;
 mod start;
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -49,6 +50,7 @@ mod nr {
     pub const FSTAT: i64 = 5;
     pub const LSTAT: i64 = 6;
     pub const POLL: i64 = 7;
+    pub const PIPE: i64 = 22;
     pub const LSEEK: i64 = 8;
     pub const MMAP: i64 = 9;
     pub const MPROTECT: i64 = 10;
@@ -94,6 +96,8 @@ mod nr {
     pub const UNAME: i64 = 63;
     pub const FCNTL: i64 = 72;
     pub const FSYNC: i64 = 74;
+    pub const FDATASYNC: i64 = 75;
+    pub const SYNC: i64 = 162;
     pub const FTRUNCATE: i64 = 77;
     pub const GETCWD: i64 = 79;
     pub const CHDIR: i64 = 80;
@@ -102,9 +106,13 @@ mod nr {
     pub const RMDIR: i64 = 84;
     pub const UNLINK: i64 = 87;
     pub const READLINK: i64 = 89;
+    pub const CHMOD: i64 = 90;
+    pub const FCHMOD: i64 = 91;
     pub const UMASK: i64 = 95;
     pub const GETTIMEOFDAY: i64 = 96;
     pub const GETRLIMIT: i64 = 97;
+    pub const GETRUSAGE: i64 = 98;
+    pub const SYSINFO: i64 = 99;
     pub const GETUID: i64 = 102;
     pub const GETGID: i64 = 104;
     pub const SETUID: i64 = 105;
@@ -115,6 +123,7 @@ mod nr {
     pub const SIGALTSTACK: i64 = 131;
     pub const ARCH_PRCTL: i64 = 158;
     pub const GETTID: i64 = 186;
+    pub const TKILL: i64 = 200;
     pub const TIME: i64 = 201;
     pub const FUTEX: i64 = 202;
     pub const GETDENTS64: i64 = 217;
@@ -130,6 +139,7 @@ mod nr {
     pub const UNLINKAT: i64 = 263;
     pub const RENAMEAT: i64 = 264;
     pub const READLINKAT: i64 = 267;
+    pub const FCHMODAT: i64 = 268;
     pub const FACCESSAT: i64 = 269;
     pub const PPOLL: i64 = 271;
     pub const SET_ROBUST_LIST: i64 = 273;
@@ -186,7 +196,7 @@ unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i6
             nr::DUP2 => fs::dup2(a as i32, b as i32),
             nr::DUP3 => fs::dup2(a as i32, b as i32),
             nr::FTRUNCATE => fs::ftruncate(a as i32, b as u64),
-            nr::FSYNC => 0,
+            nr::FSYNC | nr::FDATASYNC | nr::SYNC => fs::sync(),
             nr::GETCWD => fs::getcwd(a as *mut u8, b as usize),
             nr::CHDIR => fs::chdir(a as *const u8),
             nr::MKDIR => fs::mkdirat(AT_FDCWD, a as *const u8),
@@ -200,7 +210,9 @@ unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i6
             nr::POLL => fs::poll(a as *mut fs::PollFd, b as usize, c as i32),
             nr::PPOLL => fs::poll(a as *mut fs::PollFd, b as usize, ppoll_timeout(c as *const i64)),
             nr::UMASK => 0o022,
-            nr::PIPE2 => -ENOSYS,
+            // File modes are synthesized (there are no users); setting one
+            // succeeds and changes nothing, as `ld` expects for its output.
+            nr::CHMOD | nr::FCHMOD | nr::FCHMODAT => 0,
 
             // Sockets. The work is in `net`, over the network service; these
             // arms only unpack the Linux argument order.
@@ -244,7 +256,13 @@ unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i6
             nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0,
             nr::SETUID | nr::SETGID => 0,
             nr::UNAME => uname(a as *mut u8),
+            nr::SYSINFO => sysinfo(a as *mut u8),
             nr::GETRLIMIT | nr::PRLIMIT64 => -ENOSYS,
+            // No accounting: every counter in `struct rusage` (144 bytes) is zero.
+            nr::GETRUSAGE => {
+                core::ptr::write_bytes(b as *mut u8, 0, 144);
+                0
+            }
             nr::GETRANDOM => getrandom(a as *mut u8, b as usize),
 
             nr::CLOCK_GETTIME => clock_gettime(a as i32, b as *mut i64),
@@ -264,9 +282,17 @@ unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i6
             nr::RT_SIGACTION => rt_sigaction(b as *const u8, c as *mut u8),
             nr::RT_SIGPROCMASK => rt_sigprocmask(c as *mut u64),
             nr::SIGALTSTACK => 0,
-            nr::KILL | nr::TGKILL => kill(b as i32),
+            nr::KILL | nr::TKILL => kill(b as i32),
+            nr::TGKILL => kill(c as i32),
 
-            nr::CLONE | nr::FORK | nr::VFORK | nr::EXECVE | nr::WAIT4 => -ENOSYS,
+            // Programs start programs through posix_spawn, whose
+            // clone(CLONE_VM|CLONE_VFORK) reaches spawn.rs through musl's
+            // __clone, not this syscall. A copying fork needs K4 and K6.
+            nr::CLONE | nr::FORK | nr::VFORK => -ENOSYS,
+            nr::EXECVE => spawn::execve(a as *const u8, b as *const *const u8, c as *const *const u8),
+            nr::WAIT4 => spawn::wait4(a as i32, b as *mut i32, c as i32, d as *mut u8),
+            nr::PIPE2 => fs::pipe2(a as *mut i32, b as i32),
+            nr::PIPE => fs::pipe2(a as *mut i32, 0),
 
             nr::EXIT | nr::EXIT_GROUP => exit(a as i32),
 
@@ -330,7 +356,11 @@ unsafe fn arch_prctl(code: i32, value: u64) -> i64 {
     }
 }
 
-fn exit(code: i32) -> ! {
+pub(crate) fn exit(code: i32) -> ! {
+    // A posix_spawn child that could not exec: it ends, this process does not.
+    if spawn::in_child() {
+        spawn::exit_child(code);
+    }
     // The terminal outlives the program: a raw-mode program that exits without
     // restoring the console would leave the next reader getting keys.
     fs::reset_console_mode();
@@ -346,6 +376,24 @@ fn kill(signal: i32) -> i64 {
         0 => 0,
         _ => exit(128 + signal),
     }
+}
+
+/// `sysinfo`. GCC sizes its garbage collector from the physical memory it
+/// reports. NodeOS does not tell a process how much memory the machine has,
+/// and what matters is the process's own envelope anyway, so this reports a
+/// modest fixed machine: 512 MiB, half of it free, no swap.
+unsafe fn sysinfo(out: *mut u8) -> i64 {
+    const MIB: u64 = 1024 * 1024;
+    // SAFETY: the Linux contract: `out` points at a 112-byte `struct sysinfo`.
+    unsafe {
+        core::ptr::write_bytes(out, 0, 112);
+        (out as *mut i64).write((libnode::clock_ns() / 1_000_000_000) as i64); // uptime
+        (out.add(32) as *mut u64).write(512 * MIB); // totalram
+        (out.add(40) as *mut u64).write(256 * MIB); // freeram
+        (out.add(80) as *mut u16).write(1); // procs
+        (out.add(104) as *mut u32).write(1); // mem_unit
+    }
+    0
 }
 
 unsafe fn uname(out: *mut u8) -> i64 {
