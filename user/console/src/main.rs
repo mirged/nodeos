@@ -386,7 +386,7 @@ fn handle_request(
             screen.commit(wm);
             let _ = client.reply(&message, Message::new(proto::reply_kind(message.kind)));
         }
-        proto::CONSOLE_WRITE_TEXT => {
+        proto::CONSOLE_WRITE_TEXT | proto::CONSOLE_WRITE_ERROR => {
             if let Some(text) = message.text() {
                 screen.write_text(text);
                 screen.commit(wm);

@@ -1,0 +1,30 @@
+#!/bin/sh
+# Cargo for NodeOS: build a Rust program that uses the standard library.
+#
+#   scripts/lx-cargo build --release [--manifest-path path/to/Cargo.toml]
+#
+# Rust's x86_64-unknown-linux-musl target, with one change: the program links
+# against NodeOS's musl and liblx through scripts/lx-cc instead of the copy of
+# musl Rust ships. std then makes Linux system calls exactly as it would on
+# Linux, and liblx answers them (docs/MUSL.md). The ELF lands in
+# target/x86_64-unknown-linux-musl/<profile>/ as usual, ready for nxfpack.
+#
+# Needs: rustup target add x86_64-unknown-linux-musl, the sysroot
+# (scripts/build-musl.sh) and build/lx/liblx.a (`make lx`). Use
+# `panic = "abort"` in the profile: there is no unwinder table in the image.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+target=x86_64-unknown-linux-musl
+toolchain=$(rustc --print sysroot)/lib/rustlib/$target/lib
+[ -d "$toolchain" ] || { echo "lx-cargo: no Rust std for $target; run: rustup target add $target" >&2; exit 1; }
+
+# std's `unwind` crate asks for -lunwind. Rust ships LLVM's libunwind for
+# this target beside its own musl; hand the linker that one file and nothing
+# else from there, so Rust's libc.a can never be picked up instead of ours.
+unwind=$root/build/lx/rust-unwind
+mkdir -p "$unwind"
+cp -u "$toolchain/self-contained/libunwind.a" "$unwind/libunwind.a"
+
+RUSTFLAGS="${RUSTFLAGS:-} -C linker=$root/scripts/lx-cc -C link-self-contained=no -C relocation-model=static -C target-feature=+crt-static -L $unwind" \
+    exec cargo "$@" --target "$target"

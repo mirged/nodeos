@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use libnode::sync::SpinLock;
 use net::ready;
@@ -57,13 +57,23 @@ pub fn init(console: Option<u32>, files: Option<u32>, cwd: Option<&str>) {
 // Channel calls
 // ---------------------------------------------------------------------------
 
-/// A request buffer: a header and up to [`MAX_IO`] bytes of data. One is
-/// enough while programs are single-threaded.
+/// A request buffer: a header and up to [`MAX_IO`] bytes of data. A call
+/// can block for as long as a person takes to type a line, so a thread that
+/// finds the buffer in use builds its request on the heap instead of waiting.
 struct Scratch(UnsafeCell<[u8; MAX_IO + 256]>);
-// SAFETY: used only under `SCRATCH_LOCK`.
+// SAFETY: used only by the thread that set `SCRATCH_BUSY`.
 unsafe impl Sync for Scratch {}
 static SCRATCH: Scratch = Scratch(UnsafeCell::new([0; MAX_IO + 256]));
-static SCRATCH_LOCK: SpinLock<()> = SpinLock::new(());
+static SCRATCH_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Releases [`SCRATCH`] when the call that claimed it returns.
+struct ScratchClaim;
+
+impl Drop for ScratchClaim {
+    fn drop(&mut self) {
+        SCRATCH_BUSY.store(false, Ordering::Release);
+    }
+}
 
 /// Send `kind` with the concatenation of `parts` as its payload, and receive
 /// the reply payload into `reply`. Returns the reply's length, or the errno
@@ -77,9 +87,15 @@ pub(crate) fn call(
     if channel == 0 {
         return Err(EBADF);
     }
-    let _guard = SCRATCH_LOCK.lock();
-    // SAFETY: `SCRATCH_LOCK` is held, so this is the only reference.
-    let scratch = unsafe { &mut *SCRATCH.0.get() };
+    let mut heap = Vec::new();
+    let (_claim, scratch): (Option<ScratchClaim>, &mut [u8]) = if !SCRATCH_BUSY.swap(true, Ordering::Acquire) {
+        // SAFETY: this thread set `SCRATCH_BUSY`, so this is the only
+        // reference until the claim drops.
+        (Some(ScratchClaim), unsafe { &mut *SCRATCH.0.get() })
+    } else {
+        heap.resize(parts.iter().map(|part| part.len()).sum(), 0);
+        (None, &mut heap[..])
+    };
     let mut len = 0;
     for part in parts {
         if len + part.len() > scratch.len() {
@@ -230,13 +246,13 @@ fn fs_truncate(node: u64, length: u64) -> Result<(), i64> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tty {
+pub(crate) enum Tty {
     Input,
     Output,
     Error,
 }
 
-struct File {
+pub(crate) struct File {
     node: u64,
     path: String,
     offset: u64,
@@ -244,7 +260,7 @@ struct File {
     flags: i32,
 }
 
-struct Dir {
+pub(crate) struct Dir {
     node: u64,
     path: String,
     /// `(name, is_directory)`, fetched on the first `getdents64`.
@@ -254,30 +270,33 @@ struct Dir {
 
 /// A file this process answers itself, such as `/etc/resolv.conf`: the bytes
 /// come from the network service, not from the disk.
-struct MemFile {
+pub(crate) struct MemFile {
     content: Vec<u8>,
     offset: usize,
 }
 
-/// One end of a pipe. Both ends live in this process: a pipe exists so that
-/// `posix_spawn` can report an `execve` failure from its child back to the
-/// caller, and the "child" runs in this address space until it execs
-/// (`spawn.rs`). Nothing is passed to another process through one, so a read
-/// that would have to wait for a writer cannot ever be satisfied, and it
-/// reports `EAGAIN` instead of blocking forever.
-struct PipeEnd {
-    pipe: Arc<SpinLock<Pipe>>,
+/// One end of a pipe. Both ends live in this process. A program this
+/// process starts can still be on the other end: its console is then served
+/// by this process (`relay.rs`), which moves what it writes into the pipe and
+/// answers its reads from it. A read that would wait for a writer blocks
+/// only when such a program could still write; when nothing could ever fill
+/// the pipe, it reports `EAGAIN` instead of blocking forever.
+pub(crate) struct PipeEnd {
+    pub(crate) pipe: Arc<SpinLock<Pipe>>,
     write: bool,
+    nonblock: bool,
 }
 
-struct Pipe {
-    data: alloc::collections::VecDeque<u8>,
-    writer_open: bool,
-    reader_open: bool,
+pub(crate) struct Pipe {
+    pub(crate) data: alloc::collections::VecDeque<u8>,
+    pub(crate) writer_open: bool,
+    pub(crate) reader_open: bool,
 }
 
-enum Object {
+pub(crate) enum Object {
     Tty(Tty),
+    /// `/dev/null`: reads end at once, writes vanish.
+    Null,
     File(File),
     Dir(Dir),
     Socket(crate::net::Socket),
@@ -299,19 +318,19 @@ impl Drop for Object {
                     pipe.reader_open = false;
                 }
             }
-            Object::Tty(_) | Object::Mem(_) => {}
+            Object::Tty(_) | Object::Mem(_) | Object::Null => {}
         }
     }
 }
 
-type Entry = Arc<SpinLock<Object>>;
+pub(crate) type Entry = Arc<SpinLock<Object>>;
 
 static TABLE: SpinLock<Vec<Option<Entry>>> = SpinLock::new(Vec::new());
 
 /// Highest descriptor plus one, like `RLIMIT_NOFILE`.
 const MAX_FDS: usize = 256;
 
-fn get(fd: i32) -> Result<Entry, i64> {
+pub(crate) fn get(fd: i32) -> Result<Entry, i64> {
     let table = TABLE.lock();
     table.get(fd as usize).and_then(|slot| slot.clone()).ok_or(EBADF)
 }
@@ -345,6 +364,8 @@ pub fn close(fd: i32) -> i64 {
     // The object (and its FS_CLOSE) goes when the last descriptor sharing it
     // does, outside the table lock.
     drop(entry);
+    // Closing a pipe a started program reads from is its end of file.
+    crate::relay::pump();
     0
 }
 
@@ -466,6 +487,9 @@ fn open_path(dirfd: i32, path: &str, flags: i32) -> Result<i64, i64> {
     // Files the network service supplies, for musl's resolver: there is no
     // `/etc` on the disk, and these two are the only paths a program reads
     // before it can reach the network at all.
+    if path == "/dev/null" {
+        return Ok(install_at_least(Arc::new(SpinLock::new(Object::Null)), 0));
+    }
     if let Some(content) = crate::net::synthetic_file(&path) {
         if flags & O_ACCMODE != O_RDONLY {
             return Err(EACCES);
@@ -519,19 +543,16 @@ pub unsafe fn read(fd: i32, buf: *mut u8, len: usize) -> i64 {
     match &mut *object {
         Object::Tty(Tty::Input) => read_console(out),
         Object::Tty(_) => -EBADF,
+        Object::Null => 0,
         Object::Dir(_) => -EISDIR,
         Object::Socket(socket) => crate::net::recv(socket, out, None),
         Object::Pipe(end) if end.write => -EBADF,
         Object::Pipe(end) => {
-            let mut pipe = end.pipe.lock();
-            if pipe.data.is_empty() {
-                return if pipe.writer_open { -EAGAIN } else { 0 };
-            }
-            let got = pipe.data.len().min(out.len());
-            for (slot, byte) in out.iter_mut().zip(pipe.data.drain(..got)) {
-                *slot = byte;
-            }
-            got as i64
+            // Not under the descriptor's lock: waiting here serves the
+            // programs that write into the pipe, which locks their ends.
+            let (pipe, nonblock) = (end.pipe.clone(), end.nonblock);
+            drop(object);
+            read_pipe(&pipe, out, nonblock)
         }
         Object::Mem(mem) => {
             let available = mem.content.len().saturating_sub(mem.offset);
@@ -548,6 +569,41 @@ pub unsafe fn read(fd: i32, buf: *mut u8, len: usize) -> i64 {
             Err(errno) => -errno,
         },
     }
+}
+
+fn read_pipe(pipe: &Arc<SpinLock<Pipe>>, out: &mut [u8], nonblock: bool) -> i64 {
+    loop {
+        {
+            let mut pipe = pipe.lock();
+            if !pipe.data.is_empty() {
+                let got = pipe.data.len().min(out.len());
+                for (slot, byte) in out.iter_mut().zip(pipe.data.drain(..got)) {
+                    *slot = byte;
+                }
+                return got as i64;
+            }
+            if !pipe.writer_open {
+                return 0;
+            }
+        }
+        if nonblock || !crate::relay::feeds(pipe) {
+            return -EAGAIN;
+        }
+        crate::relay::wait(0);
+        crate::relay::pump();
+    }
+}
+
+/// Whether a read of the pipe would not block: it has data, it is at end
+/// of file, or nothing could ever write to it.
+fn pipe_readable(pipe: &Arc<SpinLock<Pipe>>) -> bool {
+    {
+        let state = pipe.lock();
+        if !state.data.is_empty() || !state.writer_open {
+            return true;
+        }
+    }
+    !crate::relay::feeds(pipe)
 }
 
 pub unsafe fn pread(fd: i32, buf: *mut u8, len: usize, offset: u64) -> i64 {
@@ -578,13 +634,19 @@ pub unsafe fn write(fd: i32, buf: *const u8, len: usize) -> i64 {
         Object::Dir(_) => -EISDIR,
         Object::Socket(socket) => crate::net::send(socket, data, None),
         Object::Mem(_) => -EACCES,
+        Object::Null => data.len() as i64,
         Object::Pipe(end) if !end.write => -EBADF,
         Object::Pipe(end) => {
-            let mut pipe = end.pipe.lock();
-            if !pipe.reader_open {
-                return -EPIPE;
+            {
+                let mut pipe = end.pipe.lock();
+                if !pipe.reader_open {
+                    return -EPIPE;
+                }
+                pipe.data.extend(data.iter().copied());
             }
-            pipe.data.extend(data.iter().copied());
+            drop(object);
+            // A started program may be waiting for this line.
+            crate::relay::pump();
             data.len() as i64
         }
         Object::File(file) => {
@@ -855,7 +917,11 @@ fn key_bytes(key: proto::ConsoleKey, out: &mut [u8; 8]) -> usize {
 /// a program's output, and it is the only record when the console is gone.
 static MIRROR: SpinLock<Vec<u8>> = SpinLock::new(Vec::new());
 
-fn write_console(_kind: Tty, data: &[u8]) -> i64 {
+/// Whether the console takes [`proto::CONSOLE_WRITE_ERROR`]: 0 unknown,
+/// 1 yes, 2 no (fall back to plain text).
+static ERROR_STREAM: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn write_console(kind: Tty, data: &[u8]) -> i64 {
     // The console takes UTF-8 and drops anything else; a program writing
     // arbitrary bytes still gets them through, with non-UTF-8 shown as '?'.
     for chunk in data.chunks(MAX_IO) {
@@ -863,7 +929,19 @@ fn write_console(_kind: Tty, data: &[u8]) -> i64 {
             Ok(_) => alloc::borrow::Cow::Borrowed(chunk),
             Err(_) => chunk.iter().map(|&b| if b < 0x80 { b } else { b'?' }).collect::<Vec<u8>>().into(),
         };
-        let _ = call(CONSOLE.load(Ordering::Relaxed), proto::CONSOLE_WRITE_TEXT, &[&text], &mut []);
+        let console = CONSOLE.load(Ordering::Relaxed);
+        if kind == Tty::Error && ERROR_STREAM.load(Ordering::Relaxed) != 2 {
+            match call(console, proto::CONSOLE_WRITE_ERROR, &[&text], &mut []) {
+                Ok(_) => {
+                    ERROR_STREAM.store(1, Ordering::Relaxed);
+                    continue;
+                }
+                // A console with one stream; and it never will have two.
+                Err(EINVAL) if ERROR_STREAM.load(Ordering::Relaxed) == 0 => ERROR_STREAM.store(2, Ordering::Relaxed),
+                Err(_) => continue,
+            }
+        }
+        let _ = call(console, proto::CONSOLE_WRITE_TEXT, &[&text], &mut []);
     }
     let mut mirror = MIRROR.lock();
     for &byte in data {
@@ -1173,20 +1251,23 @@ pub unsafe fn ioctl(fd: i32, request: u64, arg: *mut u8) -> i64 {
         Err(errno) => return -errno,
     };
     let mut object = entry.lock();
-    if let Object::Socket(socket) = &mut *object {
-        if request == FIONBIO {
-            if arg.is_null() {
-                return -EFAULT;
-            }
-            // SAFETY: the Linux contract: `arg` points at an int.
-            let on = unsafe { (arg as *const i32).read() } != 0;
-            if on {
-                socket.flags |= O_NONBLOCK;
-            } else {
-                socket.flags &= !O_NONBLOCK;
-            }
-            return 0;
+    if request == FIONBIO {
+        if arg.is_null() {
+            return -EFAULT;
         }
+        // SAFETY: the Linux contract: `arg` points at an int.
+        let on = unsafe { (arg as *const i32).read() } != 0;
+        match &mut *object {
+            Object::Socket(socket) if on => socket.flags |= O_NONBLOCK,
+            Object::Socket(socket) => socket.flags &= !O_NONBLOCK,
+            Object::Pipe(end) => end.nonblock = on,
+            // Files, the console and /dev/null never make a reader wait on
+            // anything a non-blocking flag would change.
+            _ => {}
+        }
+        return 0;
+    }
+    if let Object::Socket(_) = &*object {
         return -ENOTTY;
     }
     let is_tty = matches!(&*object, Object::Tty(_));
@@ -1280,14 +1361,17 @@ pub fn fcntl(fd: i32, command: i32, arg: i64) -> i64 {
             Object::File(file) => file.flags as i64,
             Object::Socket(socket) => (socket.flags | O_RDWR) as i64,
             Object::Mem(_) => O_RDONLY as i64,
-            Object::Pipe(end) => end.write as i64,
+            Object::Pipe(end) => end.write as i64 | if end.nonblock { O_NONBLOCK as i64 } else { 0 },
+            Object::Null => O_RDWR as i64,
             Object::Tty(Tty::Input) | Object::Dir(_) => 0,
             Object::Tty(_) => 1,
         },
         F_SETFL => {
             let requested = arg as i32;
-            if let Object::Socket(socket) = &mut *entry.lock() {
-                socket.flags = (socket.flags & !O_NONBLOCK) | (requested & O_NONBLOCK);
+            match &mut *entry.lock() {
+                Object::Socket(socket) => socket.flags = (socket.flags & !O_NONBLOCK) | (requested & O_NONBLOCK),
+                Object::Pipe(end) => end.nonblock = requested & O_NONBLOCK != 0,
+                _ => {}
             }
             0
         }
@@ -1303,8 +1387,43 @@ pub struct PollFd {
     revents: i16,
 }
 
+const POLLIN: i16 = 0x1;
+
+/// `poll`. Pipes that a started program writes into are ready only once it
+/// has written (or exited), so while one is the only thing that could become
+/// ready, this serves started programs until it does or the timeout passes.
 pub unsafe fn poll(fds: *mut PollFd, count: usize, timeout_ms: i32) -> i64 {
-    const POLLIN: i16 = 0x1;
+    let deadline = (timeout_ms >= 0).then(|| libnode::clock_ns().saturating_add(timeout_ms as u64 * 1_000_000));
+    loop {
+        let mut waiting_on_children = false;
+        let mut sockets = false;
+        // SAFETY: forwarded contract.
+        let ready = unsafe { poll_once(fds, count, timeout_ms, &mut waiting_on_children, &mut sockets) };
+        if ready != 0 || !waiting_on_children {
+            return ready;
+        }
+        let now = libnode::clock_ns();
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            return 0;
+        }
+        // With sockets in the set too, come back for them every 10 ms.
+        let slice = if sockets { Some(now + 10_000_000) } else { None };
+        let until = match (deadline, slice) {
+            (Some(deadline), Some(slice)) => deadline.min(slice),
+            (deadline, slice) => deadline.or(slice).unwrap_or(0),
+        };
+        crate::relay::wait(until);
+        crate::relay::pump();
+    }
+}
+
+unsafe fn poll_once(
+    fds: *mut PollFd,
+    count: usize,
+    timeout_ms: i32,
+    waiting_on_children: &mut bool,
+    sockets: &mut bool,
+) -> i64 {
     const POLLOUT: i16 = 0x4;
     const POLLERR: i16 = 0x8;
     const POLLHUP: i16 = 0x10;
@@ -1345,6 +1464,16 @@ pub unsafe fn poll(fds: *mut PollFd, count: usize, timeout_ms: i32) -> i64 {
                         positions[socket_count] = index;
                         socket_count += 1;
                     }
+                } else if let Object::Pipe(end) = &*object {
+                    let readable = !end.write && pipe_readable(&end.pipe);
+                    item.revents = if end.write { item.events & POLLOUT } else if readable { item.events & POLLIN } else { 0 };
+                    if !end.write && !readable {
+                        *waiting_on_children = true;
+                    }
+                    if item.revents != 0 {
+                        immediate = true;
+                        ready += 1;
+                    }
                 } else {
                     item.revents = item.events & (POLLIN | POLLOUT);
                     immediate = true;
@@ -1362,7 +1491,8 @@ pub unsafe fn poll(fds: *mut PollFd, count: usize, timeout_ms: i32) -> i64 {
     if socket_count == 0 {
         // Nothing but files and the console: there is nothing to wait on. A
         // timeout is still a timeout, so honour it rather than spinning.
-        if !immediate && timeout_ms > 0 {
+        // (Pipes a started program fills are `poll`'s to wait for.)
+        if !immediate && timeout_ms > 0 && !*waiting_on_children {
             crate::sleep_until(
                 libnode::clock_ns().saturating_add(timeout_ms as u64 * 1_000_000),
             );
@@ -1375,6 +1505,11 @@ pub unsafe fn poll(fds: *mut PollFd, count: usize, timeout_ms: i32) -> i64 {
     // answers. Ask the network service without waiting when something is
     // already ready, and with the caller's timeout when nothing is.
     let timeout = if immediate {
+        0
+    } else if *waiting_on_children {
+        // Sockets and children both: look at the sockets without waiting;
+        // `poll` then waits a short while for a child and comes round again.
+        *sockets = true;
         0
     } else if timeout_ms < 0 {
         u32::MAX
@@ -1440,6 +1575,11 @@ unsafe fn fill_stat(out: *mut u8, ino: u64, mode: u32, size: u64, mtime_ns: u64)
 }
 
 unsafe fn stat_path(path: &str, out: *mut u8) -> i64 {
+    if path == "/dev/null" {
+        // SAFETY: forwarded contract.
+        unsafe { fill_stat(out, 0, S_IFCHR | 0o666, 0, 0) };
+        return 0;
+    }
     match fs_stat(path) {
         Ok(stat) => {
             let mode = if stat.kind == proto::fs_kind::DIRECTORY { S_IFDIR | 0o755 } else { S_IFREG | 0o644 };
@@ -1471,6 +1611,11 @@ pub unsafe fn fstat(fd: i32, out: *mut u8) -> i64 {
             let size = mem.content.len() as u64;
             // SAFETY: forwarded contract.
             unsafe { fill_stat(out, 0, S_IFREG | 0o444, size, 0) };
+            return 0;
+        }
+        Object::Null => {
+            // SAFETY: forwarded contract.
+            unsafe { fill_stat(out, 0, S_IFCHR | 0o666, 0, 0) };
             return 0;
         }
         Object::Pipe(_) => {
@@ -1704,13 +1849,14 @@ fn rename_by_copy(old: &str, new: &str) -> Result<(), i64> {
 // ---------------------------------------------------------------------------
 
 /// `pipe2`: two descriptors on one in-process buffer (see [`PipeEnd`]).
-pub unsafe fn pipe2(fds: *mut i32, _flags: i32) -> i64 {
+pub unsafe fn pipe2(fds: *mut i32, flags: i32) -> i64 {
     let pipe = Arc::new(SpinLock::new(Pipe {
         data: alloc::collections::VecDeque::new(),
         writer_open: true,
         reader_open: true,
     }));
-    let end = |write| Arc::new(SpinLock::new(Object::Pipe(PipeEnd { pipe: pipe.clone(), write })));
+    let nonblock = flags & O_NONBLOCK != 0;
+    let end = |write| Arc::new(SpinLock::new(Object::Pipe(PipeEnd { pipe: pipe.clone(), write, nonblock })));
     let read = install_at_least(end(false), 0);
     if read < 0 {
         return read;
@@ -1749,9 +1895,44 @@ pub fn restore(saved: Saved) {
     drop(child);
 }
 
-/// Whether descriptor `fd` is still the console, as a child inherits it.
-pub fn is_console(fd: i32) -> bool {
-    get(fd).is_ok_and(|entry| matches!(&*entry.lock(), Object::Tty(_)))
+/// Append `data` to a file descriptor's object, at its offset, for a
+/// started program writing into it (`relay.rs`).
+pub(crate) fn write_entry(entry: &Entry, data: &[u8]) -> Result<(), i64> {
+    let mut object = entry.lock();
+    let Object::File(file) = &mut *object else { return Err(EBADF) };
+    if file.flags & O_APPEND != 0 {
+        file.offset = file.size;
+    }
+    let mut done = 0;
+    while done < data.len() {
+        let written = fs_write(file.node, file.offset, &data[done..])?;
+        if written == 0 {
+            return Err(ENOSPC);
+        }
+        file.offset += written as u64;
+        file.size = file.size.max(file.offset);
+        done += written;
+    }
+    Ok(())
+}
+
+/// The next line of a file descriptor's object, without its newline, for a
+/// started program reading from it (`relay.rs`). `None` at end of file.
+pub(crate) fn read_line_entry(entry: &Entry, limit: usize) -> Result<Option<Vec<u8>>, i64> {
+    let mut object = entry.lock();
+    let Object::File(file) = &mut *object else { return Err(EBADF) };
+    let mut buffer = alloc::vec![0u8; limit];
+    let got = fs_read(file.node, file.offset, &mut buffer)?;
+    if got == 0 {
+        return Ok(None);
+    }
+    let (line, consumed) = match buffer[..got].iter().position(|b| *b == b'\n') {
+        Some(end) => (&buffer[..end], end + 1),
+        None => (&buffer[..got], got),
+    };
+    file.offset += consumed as u64;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    Ok(Some(line.to_vec()))
 }
 
 /// The session's console and filesystem channels.

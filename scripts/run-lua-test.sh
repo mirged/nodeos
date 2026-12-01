@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Boot NodeOS and run two Linux programs built against musl: a C test program
-# and Lua 5.4 (github.com/lua/lua) running a script from the disk.
+# Boot NodeOS and run the Linux programs built against musl: C test programs
+# (stdio, posix_spawn, pthreads), Lua 5.4 (github.com/lua/lua) running a
+# script from the disk, and -- when the Rust musl target is installed -- a
+# Rust program using the standard library's threads, sync, time, fs and
+# process APIs.
 #
 # Both are ordinary C, compiled with scripts/lx-cc against the NodeOS musl
 # sysroot. liblx mirrors everything they write to stdout into the kernel log,
@@ -61,8 +64,23 @@ expect "pipe: ok 0"
 expect "ECHILD: 1"
 expect "spawn done"
 
+# pthreads: thread_create, futexes, a joiner woken by the exiting thread's
+# cleared tid, and page-granular munmap/mprotect.
+type_line "run /system/commands/threads.nxf"
+if ! wait_for_exit 4 60; then
+    echo "run-lua-test: FAIL -- the pthread test did not finish" >&2
+    plain_log | grep -E "lx:|run:|panic|fault|exception" | tail -20 >&2
+    exit 1
+fi
+expect "mutex: counter=80000 (expected 80000), results=6"
+expect "condvar: woken"
+expect "timedwait: ETIMEDOUT"
+expect "detached: ran"
+expect "mm: munmap middle=0 ends=ac mprotect=0 wrote=n"
+expect "threads done"
+
 type_line "run /system/commands/lua.nxf /home/examples/hello.lua"
-if ! wait_for_exit 4 120; then
+if ! wait_for_exit 5 120; then
     echo "run-lua-test: FAIL -- lua did not finish" >&2
     plain_log | grep -E "lx:|run:|panic|fault|exception" | tail -20 >&2
     exit 1
@@ -87,7 +105,7 @@ sleep 3
 type_line "x = 6*7"
 type_line "print(\"answer\", x)"
 type_line "os.exit(0)"
-if ! wait_for_exit 5 60; then
+if ! wait_for_exit 6 60; then
     echo "run-lua-test: FAIL -- the interactive lua session did not exit" >&2
     plain_log | grep -E "lx:|run:|panic|fault|exception" | tail -20 >&2
     exit 1
@@ -97,6 +115,34 @@ if plain_log | grep -qE "lx: \| .*answer	42"; then
 else
     echo "run-lua-test: FAIL -- the REPL did not evaluate typed input" >&2
     fail=1
+fi
+
+# Rust's std. It starts three children of its own (hello, and itself twice
+# as a filter) and kills a fourth, so five exit lines in all.
+if [[ -f "${ROOT}/build/lx/stdtest.nxf" ]]; then
+    type_line "run /system/commands/stdtest.nxf"
+    if ! wait_for_exit 10 120; then
+        echo "run-lua-test: FAIL -- the Rust std test did not finish" >&2
+        plain_log | grep -E "lx:|run:|panic|fault|exception" | tail -30 >&2
+        exit 1
+    fi
+    expect "rust: hello from Rust std on NodeOS"
+    expect "collections: the=3 distinct=9"
+    expect "time: wall clock after 2024: true"
+    expect "fs: read back \"written by std::fs\", 19 bytes"
+    expect "threads: mutex counter=40000"
+    expect "channels: received=300 sum=314850"
+    expect "condvar: woken after >=30ms: true"
+    expect "condvar: wait_timeout timed out: true"
+    expect "scope: barrier passed by 3"
+    expect "sleep: 50ms took between 50 and 500ms: true"
+    expect "command: status=0 captured hello: true"
+    expect "pipes: stdout=\"ONE\\nTWO\\n\" stderr=\"echoed 2\\n\""
+    expect "null: status=0"
+    expect "kill: signal=Some(9)"
+    expect "rust done"
+else
+    echo "run-lua-test: SKIP Rust std test (no build/lx/stdtest.nxf; rustup target add x86_64-unknown-linux-musl)"
 fi
 
 if (( $(plain_log | grep -c "lx: exited with 0") < 3 )); then

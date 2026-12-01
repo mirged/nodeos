@@ -22,6 +22,7 @@ extern crate alloc;
 pub mod arch;
 pub mod boot;
 pub mod drivers;
+pub mod entropy;
 pub mod ipc;
 pub mod launch;
 pub mod loader;
@@ -111,6 +112,7 @@ pub extern "C" fn kmain(magic: u32, info: u64) -> ! {
     // anything wants to measure anything.
     // SAFETY: interrupts are disabled and the PIT is unowned.
     unsafe { time::init() };
+    entropy::init();
 
     // ---- Architectural bring-up -------------------------------------------
     // SAFETY: first and only call, on the boot CPU, with interrupts disabled.

@@ -65,7 +65,7 @@ fi
 cp "$src/kirc" "$out/kirc"
 offenders=$(objdump -d "$out/kirc" |
     awk '/^[0-9a-f]+ <.*>:$/ { fn = $2 } /\tsyscall *$/ { print fn }' |
-    sort -u | grep -vE '^<(_R|__libnode_start>|__libnode_main>|__lx_syscall>)' || true)
+    sort -u | grep -vE '^<(_R|__libnode_start>|__libnode_main>|__lx_syscall>|__lx_thread_entry>|__lx_final_exit>|__lx_unmapself>)' || true)
 if [ -n "$offenders" ]; then
     echo "build-kirc: $out/kirc issues raw syscalls outside libnode/liblx:" >&2
     echo "$offenders" >&2

@@ -311,6 +311,12 @@ pub const CONSOLE_GET_CURSOR: u32 = 0x5009;
 /// Set terminal text size. Payload: little-endian u32 (0 small, 1 normal,
 /// 2 large). Earlier output is rewrapped; reply payload is [`ConsoleInfo`].
 pub const CONSOLE_SET_FONT: u32 = 0x500A;
+/// Write text to the error stream: [`CONSOLE_WRITE_TEXT`] for a program's
+/// standard error. The console shows it like any other text; a process
+/// serving another program's console (a parent that redirected its output)
+/// can send it somewhere else. A server that does not know it replies with
+/// an error, and the writer falls back to [`CONSOLE_WRITE_TEXT`].
+pub const CONSOLE_WRITE_ERROR: u32 = 0x500B;
 
 /// Reply to [`CONSOLE_GET_INFO`].
 #[repr(C)]

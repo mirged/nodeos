@@ -1,18 +1,17 @@
-//! `mmap` and `munmap`, over memory objects.
+//! `mmap`, `munmap` and `mprotect`, over memory objects.
 //!
 //! Every mapping is a fresh, demand-paged VMO mapped into the heap window.
 //! The VMO handle is closed as soon as it is mapped: the mapping keeps the
 //! object alive, and unmapping it is then all it takes to free the memory.
 //!
-//! Two Linux behaviours are approximated, both documented in docs/MUSL.md
-//! (K5): protections never narrow below read-write (`PROT_NONE` reservations
-//! are mapped usable, and `mprotect` succeeds without changing anything), and
-//! an `munmap` of part of a mapping leaves it mapped. musl's allocator does
-//! neither in a way that matters: it unmaps what it mapped, whole.
+//! The kernel splits regions on `memory_unmap_range` and
+//! `memory_protect_range`, so Linux's page-granular semantics hold: an
+//! `munmap` of the middle of a mapping leaves both ends, and `mprotect` can
+//! widen a `PROT_NONE` reservation (a thread stack's guard, an allocator's
+//! reserved range) up to read-write, because the handle each mapping was
+//! made through carried that right. The one liblx policy on top is W^X: no
+//! page is ever writable and executable at once.
 
-use alloc::vec::Vec;
-
-use libnode::sync::SpinLock;
 use nodeos_abi::types::{MapFlags, MapWindow};
 use nodeos_abi::Syscall;
 
@@ -20,20 +19,40 @@ use crate::errno::*;
 
 const PAGE: u64 = 4096;
 
+const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
 const PROT_EXEC: i32 = 0x4;
 const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
 
-/// `(base, len)` of every mapping made here, so that `munmap` can tell a
-/// whole mapping from part of one.
-static REGIONS: SpinLock<Vec<(u64, u64)>> = SpinLock::new(Vec::new());
+/// The NodeOS permissions for Linux `prot`, or `EACCES` for write+execute.
+fn map_flags(prot: i32) -> Result<MapFlags, i64> {
+    if prot & PROT_EXEC != 0 && prot & PROT_WRITE != 0 {
+        return Err(EACCES);
+    }
+    let mut flags = MapFlags(0);
+    // x86 cannot make a page writable or executable but not readable.
+    if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+        flags = flags.or(MapFlags::READ);
+    }
+    if prot & PROT_WRITE != 0 {
+        flags = flags.or(MapFlags::WRITE);
+    }
+    if prot & PROT_EXEC != 0 {
+        flags = flags.or(MapFlags::EXECUTE);
+    }
+    Ok(flags)
+}
 
 pub unsafe fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: u64) -> i64 {
-    if len == 0 || offset % PAGE != 0 {
+    if len == 0 || offset % PAGE != 0 || (flags & MAP_FIXED != 0 && addr % PAGE != 0) {
         return -EINVAL;
     }
     let len = len.div_ceil(PAGE) * PAGE;
+    let map_flags = match map_flags(prot) {
+        Ok(flags) => flags,
+        Err(errno) => return -errno,
+    };
 
     // SAFETY: scalar arguments.
     let raw = unsafe { libnode::sys::syscall2(Syscall::MemoryAllocate, len, 0) };
@@ -51,45 +70,60 @@ pub unsafe fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: 
         }
     }
 
-    // W^X: an executable mapping is read-execute and nothing else. The bytes
-    // were written through the object, not the mapping, so nothing is lost.
-    let map_flags = if prot & PROT_EXEC != 0 {
-        if prot & PROT_WRITE != 0 {
-            close(vmo);
-            return -EACCES;
-        }
-        MapFlags::READ.or(MapFlags::EXECUTE)
+    // MAP_FIXED replaces whatever was there, as on Linux.
+    let hint = if flags & MAP_FIXED != 0 {
+        munmap(addr, len);
+        addr
     } else {
-        MapFlags::READ.or(MapFlags::WRITE)
+        0
     };
-    let hint = if flags & MAP_FIXED != 0 { addr } else { 0 };
     let encoded = map_flags.0 as u64 | ((MapWindow::Heap as u64) << 16);
     // SAFETY: scalar arguments; the kernel validates the range and the hint.
     let raw = unsafe { libnode::sys::syscall6(Syscall::MemoryMap, 0, vmo, 0, len, encoded, hint) };
     close(vmo);
     match libnode::sys::status(raw) {
-        Ok(base) => {
-            REGIONS.lock().push((base as u64, len));
-            base
-        }
+        Ok(base) => base,
         Err(error) => -from_error(error),
     }
 }
 
 pub fn munmap(addr: u64, len: u64) -> i64 {
-    let mut regions = REGIONS.lock();
-    let Some(index) = regions.iter().position(|(base, size)| addr >= *base && addr < base + size) else {
-        // Linux allows unmapping nothing.
-        return 0;
-    };
-    let (base, size) = regions[index];
-    if addr == base && len >= size {
-        regions.remove(index);
-        // SAFETY: scalar arguments.
-        unsafe { libnode::sys::syscall2(Syscall::MemoryUnmap, 0, base) };
+    if addr % PAGE != 0 || len == 0 {
+        return -EINVAL;
     }
-    0
+    // SAFETY: scalar arguments; pages that are not mapped are ignored.
+    let raw = unsafe { libnode::sys::syscall3(Syscall::MemoryUnmapRange, 0, addr, len) };
+    match libnode::sys::status(raw) {
+        Ok(_) => 0,
+        Err(error) => -from_error(error),
+    }
 }
+
+pub fn mprotect(addr: u64, len: u64, prot: i32) -> i64 {
+    if addr % PAGE != 0 {
+        return -EINVAL;
+    }
+    if len == 0 {
+        return 0;
+    }
+    let flags = match map_flags(prot) {
+        Ok(flags) => flags,
+        Err(errno) => return -errno,
+    };
+    // SAFETY: scalar arguments.
+    let raw = unsafe { libnode::sys::syscall4(Syscall::MemoryProtectRange, 0, addr, len, flags.0 as u64) };
+    match libnode::sys::status(raw) {
+        Ok(_) => 0,
+        // Linux: part of the range is not mapped.
+        Err(nodeos_abi::Error::NotFound) => -ENOMEM,
+        Err(error) => -from_error(error),
+    }
+}
+
+/// Bookkeeping for a mapping that is about to be unmapped behind liblx's
+/// back (a detached thread freeing its own stack). There is none: the
+/// kernel's regions are the only record.
+pub fn forget(_base: u64, _len: u64) {}
 
 fn close(handle: u64) {
     // SAFETY: scalar argument.

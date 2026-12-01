@@ -2,7 +2,7 @@
 
 /// The complete NodeOS syscall set.
 ///
-/// Thirty entry points. Compare against roughly 350 on Linux: the
+/// Thirty-nine entry points. Compare against roughly 350 on Linux: the
 /// difference is not minimalism for its own sake, it is that every operation a
 /// Unix kernel performs on behalf of a *policy* -- naming files, resolving
 /// hostnames, deciding who may signal whom -- happens in a userspace service
@@ -91,11 +91,28 @@ pub enum Syscall {
     /// Set a thread's `FS` base: the userspace thread pointer that a C
     /// runtime's TLS hangs off.
     ThreadSetFsBase = 32,
+
+    // ---- Threads and memory, for a C runtime --------------------------------
+    /// Block while the `u32` at an address still holds an expected value.
+    FutexWait = 33,
+    /// Wake threads blocked in `futex_wait` on an address.
+    FutexWake = 34,
+    /// Remove the mappings of a page range, splitting regions at its edges.
+    MemoryUnmapRange = 35,
+    /// Change the permissions of a page range, up to what the handle that
+    /// created each mapping allowed.
+    MemoryProtectRange = 36,
+    /// Terminate another process.
+    ProcessKill = 37,
+    /// Read the wall clock, in nanoseconds since the Unix epoch.
+    ClockRealtime = 38,
+    /// Fill a buffer with random bytes.
+    Entropy = 39,
 }
 
 impl Syscall {
     /// Highest implemented syscall number.
-    pub const MAX: u64 = Self::ThreadSetFsBase as u64;
+    pub const MAX: u64 = Self::Entropy as u64;
 
     /// Decode a raw syscall number.
     pub const fn from_u64(value: u64) -> Option<Self> {
@@ -136,7 +153,14 @@ impl Syscall {
             28 => Self::DevicePioRead,
             29 => Self::DevicePioWrite,
             30 => Self::DeviceDmaAlloc,
-            _ => Self::ThreadSetFsBase,
+            32 => Self::ThreadSetFsBase,
+            33 => Self::FutexWait,
+            34 => Self::FutexWake,
+            35 => Self::MemoryUnmapRange,
+            36 => Self::MemoryProtectRange,
+            37 => Self::ProcessKill,
+            38 => Self::ClockRealtime,
+            _ => Self::Entropy,
         })
     }
 
@@ -176,6 +200,13 @@ impl Syscall {
             Self::DevicePioWrite => "device_pio_write",
             Self::DeviceDmaAlloc => "device_dma_alloc",
             Self::ThreadSetFsBase => "thread_set_fs_base",
+            Self::FutexWait => "futex_wait",
+            Self::FutexWake => "futex_wake",
+            Self::MemoryUnmapRange => "memory_unmap_range",
+            Self::MemoryProtectRange => "memory_protect_range",
+            Self::ProcessKill => "process_kill",
+            Self::ClockRealtime => "clock_realtime",
+            Self::Entropy => "entropy",
         }
     }
 }

@@ -41,6 +41,7 @@ pub fn run() {
     handle_generations_prevent_reuse();
     namespaces_isolate();
     memory_objects_and_cow();
+    ranges_split_and_protect_up_to_rights();
     ipc_is_typed_and_capability_carrying();
     ipc_request_reply_across_threads();
     scheduler_classes_are_ordered();
@@ -237,6 +238,70 @@ fn memory_objects_and_cow() {
     drop(vmo);
     let after = mm::phys::stats().free_pages;
     check!(after >= before, "tearing down a process leaked frames ({before} -> {after})");
+}
+
+/// `unmap_range` and `protect_range` work on pages, not regions, and
+/// `protect_range` widens only as far as the mapping handle's rights.
+fn ranges_split_and_protect_up_to_rights() {
+    use crate::mm::layout::Window;
+    let page = 4096u64;
+    let process = Process::new("test/ranges", None, CapSet::NONE).expect("process");
+    let space = process.space();
+
+    // Unmapping the middle page of three leaves two regions, each still
+    // backed by the right part of the object.
+    let vmo = Vmo::new_anonymous(3 * page, false).expect("vmo");
+    vmo.write(2 * page, b"third").expect("vmo write");
+    let base = space
+        .map_with_rights(vmo.clone(), 0, 3 * page, MapFlags::READ.or(MapFlags::WRITE), Window::Heap, None, Rights::VMO_DEFAULT)
+        .expect("map");
+    check!(space.unmap_range(base + page, page).is_ok(), "unmap_range of the middle page failed");
+    check!(space.region_at(base).is_some_and(|r| r.len == page), "head of a split region is wrong");
+    check!(space.region_at(base + page).is_none(), "unmapped middle page is still mapped");
+    let tail = space.region_at(base + 2 * page);
+    check!(tail.as_ref().is_some_and(|r| r.vmo_offset == 2 * page && r.len == page), "tail of a split region is wrong");
+    check!(space.handle_fault(base + 2 * page, false, false), "fault in the split tail failed");
+    let (phys, _) = space.mapper().translate(base + 2 * page).expect("tail mapping");
+    let mut first = [0u8; 5];
+    // SAFETY: `phys` is a live frame the tail maps; read through the direct map.
+    unsafe { core::ptr::copy_nonoverlapping(crate::mm::phys::phys_to_virt(phys) as *const u8, first.as_mut_ptr(), 5) };
+    check!(&first == b"third", "split tail maps the wrong page of the object");
+
+    // PROT_NONE, then back up to read-write: allowed, because the handle the
+    // mapping was made through could write.
+    let reserve = Vmo::new_anonymous(2 * page, false).expect("vmo");
+    let guard = space
+        .map_with_rights(reserve, 0, 2 * page, MapFlags(0), Window::Heap, None, Rights::VMO_DEFAULT)
+        .expect("map none");
+    check!(!space.handle_fault(guard, false, false), "a PROT_NONE page was faulted in");
+    check!(
+        space.protect_range(guard + page, page, MapFlags::READ.or(MapFlags::WRITE)).is_ok(),
+        "protect_range could not widen within the handle's rights"
+    );
+    check!(space.handle_fault(guard + page, true, false), "widened page did not fault in writable");
+    check!(!space.handle_fault(guard, false, false), "widening one page widened its neighbour");
+    check!(space.protect_range(guard + page, page, MapFlags(0)).is_ok(), "protect_range back to none failed");
+    check!(space.mapper().translate(guard + page).is_none(), "a PROT_NONE page kept its translation");
+
+    // A mapping made through a read-only handle can never become writable.
+    let ro = space
+        .map_with_rights(vmo.clone(), 0, page, MapFlags::READ, Window::MappedFile, None, Rights::READ_ONLY.or(Rights::MAP))
+        .expect("map ro");
+    check!(
+        space.protect_range(ro, page, MapFlags::READ.or(MapFlags::WRITE)).is_err(),
+        "protect_range widened past the handle's rights"
+    );
+    // A hole in the range refuses the whole call and changes nothing.
+    check!(
+        space.protect_range(base, 3 * page, MapFlags::READ).is_err(),
+        "protect_range over a hole succeeded"
+    );
+    check!(
+        space.region_at(base).is_some_and(|r| r.flags.contains(MapFlags::WRITE)),
+        "a refused protect_range changed a region"
+    );
+
+    process.terminate(0);
 }
 
 static COUNTERS: [AtomicU64; 4] = [

@@ -173,7 +173,7 @@ $(SYSROOT)/lib/libc.a: scripts/build-musl.sh $(shell find user/lx/musl -type f)
 # memcpy and friends -- is local, so musl's string functions win and a
 # program with a Rust runtime of its own (a std program) links without
 # duplicate symbols.
-LX_EXPORTS := _start __lx_syscall __lx_clone __lx_clone_resume
+LX_EXPORTS := _start __lx_syscall __lx_clone __lx_clone_resume __lx_unmapself
 lx: user
 	@mkdir -p $(LX_DIR)
 	ld -r --whole-archive $(USER_DIR)/liblx.a -o $(LX_DIR)/liblx.o

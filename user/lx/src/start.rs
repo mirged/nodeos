@@ -95,9 +95,7 @@ fn start(mut env: Env) -> i32 {
 
     // AT_RANDOM: sixteen bytes musl takes its stack-protector canary from.
     let random = Vec::leak(alloc::vec![0u8; 16]);
-    for byte in random.iter_mut() {
-        *byte = crate::random_u64() as u8;
-    }
+    crate::fill_random(random);
 
     // SAFETY: `lx.ld` maps the ELF header at `__ehdr_start`; the program
     // header table follows it in the same segment.

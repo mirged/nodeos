@@ -17,9 +17,9 @@
 //! the bootstrap message allow, which is what keeps "what can this program
 //! do?" answerable on NodeOS even for code written for Linux.
 //!
-//! The program is single-threaded for now: `clone` reports `ENOSYS`, so the
-//! state below is guarded by spin locks that are never contended. See
-//! docs/MUSL.md for the phases that lift each limit.
+//! Threads are NodeOS threads in this process (see `thread.rs`), so the
+//! state below is guarded by spin locks that may be contended; they yield
+//! while they wait. See docs/MUSL.md for what is still missing.
 
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -30,10 +30,12 @@ mod errno;
 mod fs;
 mod mm;
 mod net;
+mod relay;
 mod spawn;
 mod start;
+mod thread;
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nodeos_abi::Syscall;
 
@@ -242,13 +244,14 @@ unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i6
             nr::MUNMAP => mm::munmap(a as u64, b as u64),
             nr::MREMAP => -ENOMEM, // mallocng falls back to malloc + copy
             nr::BRK => 0,          // and to mmap, permanently, on the first refusal
-            nr::MPROTECT | nr::MADVISE => 0,
+            nr::MPROTECT => mm::mprotect(a as u64, b as u64, c as i32),
+            nr::MADVISE => 0,
 
             nr::ARCH_PRCTL => arch_prctl(a as i32, b as u64),
-            nr::SET_TID_ADDRESS => TID,
+            nr::SET_TID_ADDRESS => thread::set_tid_address(a as u64),
             nr::SET_ROBUST_LIST | nr::RSEQ => -ENOSYS,
-            nr::FUTEX => -ENOSYS,
-            nr::GETTID => TID,
+            nr::FUTEX => thread::futex(a as u64, b as i32, c as u32, d as u64, e as u64, f as u32),
+            nr::GETTID => thread::gettid(),
             nr::GETPID => PID,
             nr::GETPPID => 1,
             // There are no users: authority is the handles a process holds.
@@ -270,7 +273,7 @@ unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i6
             nr::GETTIMEOFDAY => gettimeofday(a as *mut i64),
             nr::TIME => time(a as *mut i64),
             nr::NANOSLEEP => nanosleep(a as *const i64),
-            nr::CLOCK_NANOSLEEP => clock_nanosleep(b as i32, c as *const i64),
+            nr::CLOCK_NANOSLEEP => clock_nanosleep(a as i32, b as i32, c as *const i64),
             nr::SCHED_YIELD => {
                 libnode::yield_now();
                 0
@@ -282,7 +285,14 @@ unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i6
             nr::RT_SIGACTION => rt_sigaction(b as *const u8, c as *mut u8),
             nr::RT_SIGPROCMASK => rt_sigprocmask(c as *mut u64),
             nr::SIGALTSTACK => 0,
-            nr::KILL | nr::TKILL => kill(b as i32),
+            nr::KILL => {
+                if a > 0 && a != PID {
+                    spawn::kill(a as i32, b as i32)
+                } else {
+                    kill(b as i32)
+                }
+            }
+            nr::TKILL => kill(b as i32),
             nr::TGKILL => kill(c as i32),
 
             // Programs start programs through posix_spawn, whose
@@ -294,7 +304,14 @@ unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i6
             nr::PIPE2 => fs::pipe2(a as *mut i32, b as i32),
             nr::PIPE => fs::pipe2(a as *mut i32, 0),
 
-            nr::EXIT | nr::EXIT_GROUP => exit(a as i32),
+            nr::EXIT => {
+                if spawn::in_child() {
+                    exit(a as i32)
+                } else {
+                    thread::exit_thread(a as i32)
+                }
+            }
+            nr::EXIT_GROUP => exit(a as i32),
 
             _ => unimplemented(n),
         }
@@ -304,11 +321,10 @@ unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i6
 /// Value of `AT_FDCWD`.
 pub(crate) const AT_FDCWD: i32 = -100;
 
-/// What `getpid` and `gettid` report. A process does not know its own koid
-/// unless the launcher sent its process handle, and the shell does not; any
-/// constant other than 0 and 1 serves a single-threaded program.
+/// What `getpid` reports, and the main thread's tid (`thread::MAIN_TID`). A
+/// process does not know its own koid unless the launcher sent its process
+/// handle, and the shell does not; any constant other than 0 and 1 serves.
 const PID: i64 = 2;
-const TID: i64 = 2;
 
 fn unimplemented(n: i64) -> i64 {
     // Report each missing syscall once: the kernel log then reads as the
@@ -332,6 +348,13 @@ const ARCH_SET_FS: i32 = 0x1002;
 const ARCH_GET_FS: i32 = 0x1003;
 
 static FS_BASE: AtomicU64 = AtomicU64::new(0);
+static FS_BASE_SET: AtomicBool = AtomicBool::new(false);
+
+/// Whether musl has set up its thread pointer, so that `%fs:0` is readable
+/// on every thread (each new thread sets its own before running any C).
+pub(crate) fn fs_base_set() -> bool {
+    FS_BASE_SET.load(Ordering::Acquire)
+}
 
 unsafe fn arch_prctl(code: i32, value: u64) -> i64 {
     match code {
@@ -342,14 +365,24 @@ unsafe fn arch_prctl(code: i32, value: u64) -> i64 {
             match libnode::sys::ok(raw) {
                 Ok(()) => {
                     FS_BASE.store(value, Ordering::Relaxed);
+                    FS_BASE_SET.store(true, Ordering::Release);
                     0
                 }
                 Err(error) => -errno::from_error(error),
             }
         }
         ARCH_GET_FS => {
+            // Per thread: musl keeps the thread pointer at `%fs:0`.
+            let base = if fs_base_set() {
+                let tp: u64;
+                // SAFETY: the FS base is set on every thread once it is set.
+                unsafe { core::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, readonly, preserves_flags)) };
+                tp
+            } else {
+                FS_BASE.load(Ordering::Relaxed)
+            };
             // SAFETY: the Linux contract: `value` points at a u64.
-            unsafe { (value as *mut u64).write(FS_BASE.load(Ordering::Relaxed)) };
+            unsafe { (value as *mut u64).write(base) };
             0
         }
         _ => -EINVAL,
@@ -411,27 +444,18 @@ unsafe fn uname(out: *mut u8) -> i64 {
     0
 }
 
-/// A xorshift generator seeded from the clock. NodeOS has no entropy source
-/// yet (docs/MUSL.md, K8), so this is honest only about being unpredictable to
-/// a casual observer -- enough for hash seeds and `AT_RANDOM`, not for keys.
-pub(crate) fn random_u64() -> u64 {
-    static STATE: AtomicU64 = AtomicU64::new(0);
-    let mut x = STATE.load(Ordering::Relaxed);
-    if x == 0 {
-        x = libnode::clock_ns() ^ 0x9E37_79B9_7F4A_7C15;
+/// Fill `out` from the kernel's generator (the `entropy` syscall, at most
+/// 256 bytes a call).
+pub(crate) fn fill_random(out: &mut [u8]) {
+    for chunk in out.chunks_mut(256) {
+        // SAFETY: `chunk` is writable for its length.
+        unsafe { libnode::sys::syscall2(Syscall::Entropy, chunk.as_mut_ptr() as u64, chunk.len() as u64) };
     }
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    STATE.store(x, Ordering::Relaxed);
-    x
 }
 
 unsafe fn getrandom(out: *mut u8, len: usize) -> i64 {
-    for index in 0..len {
-        // SAFETY: the Linux contract: `out` has `len` writable bytes.
-        unsafe { out.add(index).write(random_u64() as u8) };
-    }
+    // SAFETY: the Linux contract: `out` has `len` writable bytes.
+    fill_random(unsafe { core::slice::from_raw_parts_mut(out, len) });
     len as i64
 }
 
@@ -462,12 +486,24 @@ unsafe fn rt_sigprocmask(old: *mut u64) -> i64 {
 // ---------------------------------------------------------------------------
 
 const CLOCK_REALTIME: i32 = 0;
+const CLOCK_REALTIME_COARSE: i32 = 5;
+const CLOCK_REALTIME_ALARM: i32 = 8;
+const CLOCK_TAI: i32 = 11;
 
-/// Nanoseconds on `clock`. NodeOS's only clock is monotonic since boot, and
-/// there is no wall-clock source yet (docs/MUSL.md, K8), so every Linux clock
-/// reads it: the realtime clock starts at the epoch at boot.
-fn now_ns(_clock: i32) -> u64 {
-    libnode::clock_ns()
+/// Nanoseconds since the Unix epoch: the RTC at boot plus the monotonic
+/// clock since.
+pub(crate) fn realtime_ns() -> u64 {
+    // SAFETY: takes no arguments.
+    unsafe { libnode::sys::syscall0(Syscall::ClockRealtime) as u64 }
+}
+
+/// Nanoseconds on `clock`: the wall clock for the realtime clocks, and the
+/// monotonic clock since boot for every other one.
+fn now_ns(clock: i32) -> u64 {
+    match clock {
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_REALTIME_ALARM | CLOCK_TAI => realtime_ns(),
+        _ => libnode::clock_ns(),
+    }
 }
 
 unsafe fn clock_gettime(clock: i32, out: *mut i64) -> i64 {
@@ -519,11 +555,19 @@ unsafe fn nanosleep(request: *const i64) -> i64 {
     0
 }
 
-unsafe fn clock_nanosleep(flags: i32, request: *const i64) -> i64 {
+unsafe fn clock_nanosleep(clock: i32, flags: i32, request: *const i64) -> i64 {
     const TIMER_ABSTIME: i32 = 1;
     // SAFETY: as above.
     let ns = unsafe { request.read() as u64 * 1_000_000_000 + request.add(1).read() as u64 };
-    let deadline = if flags & TIMER_ABSTIME != 0 { ns } else { libnode::clock_ns().saturating_add(ns) };
+    let deadline = if flags & TIMER_ABSTIME == 0 {
+        libnode::clock_ns().saturating_add(ns)
+    } else if now_ns(clock) != libnode::clock_ns() {
+        // An absolute wall-clock time: the same distance from now on the
+        // monotonic clock.
+        libnode::clock_ns().saturating_add(ns.saturating_sub(now_ns(clock)))
+    } else {
+        ns
+    };
     sleep_until(deadline);
     0
 }
@@ -544,9 +588,13 @@ unsafe fn ppoll_timeout(request: *const i64) -> i32 {
 }
 
 pub(crate) fn sleep_until(deadline: u64) {
-    // `wait` needs an object; there are no timer objects yet, so yield until
-    // the clock passes the deadline. Correct, if not free.
+    // A futex nobody wakes, with a deadline: the kernel parks the thread on
+    // its sleeper list, so a sleeping program costs nothing until it is due.
+    static NEVER: AtomicU64 = AtomicU64::new(0);
     while libnode::clock_ns() < deadline {
-        libnode::yield_now();
+        let word = &NEVER as *const AtomicU64 as u64;
+        if thread::wait(word, 0, deadline) == -ENOSYS {
+            libnode::yield_now();
+        }
     }
 }

@@ -23,12 +23,13 @@
 //! child that `_exit`s instead of exec'ing (because `execve` failed) becomes
 //! a child that has already exited with that status.
 //!
-//! What a started program inherits: the console as descriptors 0 to 2, the
-//! filesystem, the network if this process has it, its arguments, its
-//! environment and the working directory (as `PWD`). Other descriptors do
-//! not cross: a NodeOS process has no way yet to hand another one an open
-//! file. A child whose standard streams were redirected elsewhere is still
-//! started, on the console, and liblx logs that it did so.
+//! What a started program inherits: descriptors 0 to 2, the filesystem, the
+//! network if this process has it, its arguments, its environment and the
+//! working directory (as `PWD`). Descriptors 0 to 2 cross as a console
+//! channel: the real console when they are the console, or one this process
+//! serves when they are pipes, files or `/dev/null` (`relay.rs`). Other
+//! descriptors do not cross: a NodeOS process has no way yet to hand another
+//! one an open file.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -77,6 +78,11 @@ core::arch::global_asm!(
     ".global __lx_clone",
     ".type __lx_clone,@function",
     "__lx_clone:",
+    // CLONE_THREAD: a real thread, which thread.rs makes. Its signature is
+    // __clone's, so a jump leaves the arguments, the seventh on the stack
+    // included, exactly where it expects them.
+    "    test $0x10000, %edx",
+    "    jnz {thread}",
     "    push %rbp",
     "    push %rbx",
     "    push %r12",
@@ -124,6 +130,7 @@ core::arch::global_asm!(
     "    ret",
     ".size __lx_clone_resume, . - __lx_clone_resume",
     enter = sym clone_enter,
+    thread = sym crate::thread::clone_thread,
     returned = sym child_returned,
     options(att_syntax),
 );
@@ -135,7 +142,8 @@ extern "C" {
 /// Enter child mode, or refuse the clone with `-errno`.
 extern "C" fn clone_enter(flags: u64, resume_sp: u64) -> i64 {
     if flags & (CLONE_VM | CLONE_VFORK) != CLONE_VM | CLONE_VFORK {
-        // A thread: not yet (docs/MUSL.md, K2). pthread_create sees EAGAIN.
+        // A copying fork: not yet (docs/MUSL.md, K4 and K6). Threads never
+        // get here; `__lx_clone` sends them to thread.rs.
         return -ENOSYS;
     }
     let mut mode = CHILD_MODE.lock();
@@ -206,11 +214,10 @@ fn start(path: &str, argv: &[String], envp: &[String]) -> Result<i32, i64> {
     if !crate::fs::is_file(&path) {
         return Err(ENOENT);
     }
-    for fd in 0..3 {
-        if !crate::fs::is_console(fd) {
-            libnode::println!("lx: {path}: descriptor {fd} is not the console; the child gets the console");
-        }
-    }
+    let stdin = crate::relay::source(crate::fs::get(0).ok());
+    let stdout = crate::relay::sink(crate::fs::get(1).ok());
+    let stderr = crate::relay::sink(crate::fs::get(2).ok());
+    let relayed = !crate::relay::is_plain(&stdin, &stdout, &stderr);
     // The child starts in our working directory: liblx and the shell's
     // programs both take it from PWD.
     let pwd = alloc::format!("PWD={}", crate::fs::cwd());
@@ -225,8 +232,15 @@ fn start(path: &str, argv: &[String], envp: &[String]) -> Result<i32, i64> {
     let console = borrow(console);
     let files = borrow(files);
     let network = (network != 0).then(|| borrow(network));
-    let process = libnode::session::launch(
-        &console,
+    // A child whose streams go elsewhere gets a console this process serves.
+    let (served, handed) = if relayed {
+        let (served, handed) = Channel::create().map_err(from_error)?;
+        (Some(served), Some(handed))
+    } else {
+        (None, None)
+    };
+    let launched = libnode::session::launch(
+        handed.as_ref().unwrap_or(&console),
         &files,
         None,
         None,
@@ -234,7 +248,14 @@ fn start(path: &str, argv: &[String], envp: &[String]) -> Result<i32, i64> {
         &path,
         &arguments,
         &environment,
-    )
+    );
+    // The child holds its own duplicate of the handed end; ours would keep
+    // the channel open after it exits, and the relay would never finish.
+    drop(handed);
+    if let (Ok(_), Some(served)) = (&launched, served) {
+        crate::relay::add(served, stdin, stdout, stderr);
+    }
+    let process = launched
     .map_err(|error| match error {
         libnode::Error::InvalidArgument => ENOEXEC,
         libnode::Error::LimitExceeded => E2BIG,
@@ -330,9 +351,44 @@ pub unsafe fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut u8) -
         if options & WNOHANG != 0 {
             return 0;
         }
-        let items: Vec<(HandleValue, Signals)> = handles.iter().map(|handle| (*handle, Signals::PROCESS_TERMINATED)).collect();
+        // A child may be blocked on a request to this process (its output
+        // going into a pipe here): serve those while waiting, or neither
+        // side would ever move.
+        crate::relay::pump();
+        let mut items: Vec<(HandleValue, Signals)> = handles.iter().map(|handle| (*handle, Signals::PROCESS_TERMINATED)).collect();
+        items.extend(crate::relay::wait_items());
         if libnode::wait::wait_any(&items, 0).is_err() {
             return -EIO;
         }
+        crate::relay::pump();
+    }
+}
+
+const ESRCH: i64 = 3;
+
+/// `kill(pid, signal)` for a child this process started. Signals are not
+/// delivered on NodeOS yet, so every signal but 0 has its default fatal
+/// effect: the kernel ends the child with `process_kill`, and `wait4` reports
+/// it as killed by that signal.
+pub fn kill(pid: i32, signal: i32) -> i64 {
+    let children = CHILDREN.lock();
+    let Some(child) = children.iter().find(|child| child.pid == pid) else { return -ESRCH };
+    let Some(process) = child.process.as_ref().filter(|_| child.code.is_none()) else {
+        // Ended but not yet reaped: a zombie, which Linux lets you signal.
+        return 0;
+    };
+    if signal == 0 {
+        return 0;
+    }
+    // SAFETY: scalar arguments; the handle carries MANAGE_PROCESS, since
+    // this process created the child.
+    let raw = unsafe {
+        libnode::sys::syscall2(nodeos_abi::Syscall::ProcessKill, process.handle().raw().0 as u64, (-(signal as i64)) as u64)
+    };
+    match libnode::sys::status(raw) {
+        Ok(_) => 0,
+        // It ended on its own in the meantime.
+        Err(libnode::Error::BadState) => 0,
+        Err(error) => -from_error(error),
     }
 }

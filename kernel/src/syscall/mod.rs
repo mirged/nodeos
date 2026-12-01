@@ -161,6 +161,14 @@ fn dispatch(syscall: Syscall, args: &Args, frame: &mut TrapFrame) -> Result<i64,
         Syscall::DevicePioRead => sys_device_pio_read(args),
         Syscall::DevicePioWrite => sys_device_pio_write(args),
         Syscall::DeviceDmaAlloc => sys_device_dma_alloc(args),
+
+        Syscall::FutexWait => crate::sync::futex::wait(args.a0, args.a1 as u32, args.a2),
+        Syscall::FutexWake => crate::sync::futex::wake(args.a0, args.a1 as u32),
+        Syscall::MemoryUnmapRange => sys_memory_unmap_range(args),
+        Syscall::MemoryProtectRange => sys_memory_protect_range(args),
+        Syscall::ProcessKill => sys_process_kill(args),
+        Syscall::ClockRealtime => Ok(time::realtime_ns() as i64),
+        Syscall::Entropy => sys_entropy(args),
     }
 }
 
@@ -338,13 +346,25 @@ fn sys_process_exit(args: &Args) -> Result<i64, Error> {
 }
 
 /// `thread_create(process, entry, stack, params_ptr) -> handle`
+///
+/// The invalid handle means the calling process, by the same convention as
+/// `memory_map`'s address space: a process can always add a thread to
+/// itself, and a C runtime's `pthread_create` has no handle to itself to
+/// name.
 fn sys_thread_create(args: &Args) -> Result<i64, Error> {
     let caller = current()?;
-    let handle = caller
-        .handles()
-        .get_checked(handle_of(args.a0), Rights::MANAGE_PROCESS)
-        .map_err(map_object_error)?;
-    let target = process_arc(handle.object())?;
+    let target = if args.a0 == 0 {
+        caller.clone()
+    } else {
+        let handle = caller
+            .handles()
+            .get_checked(handle_of(args.a0), Rights::MANAGE_PROCESS)
+            .map_err(map_object_error)?;
+        process_arc(handle.object())?
+    };
+    if target.is_dying() {
+        return Err(Error::BadState);
+    }
 
     let params = if args.a3 == 0 {
         ThreadParams::default()
@@ -378,6 +398,30 @@ fn sys_thread_create(args: &Args) -> Result<i64, Error> {
         .map_err(map_object_error)?;
     sched::enqueue(&thread);
     Ok(value.0 as i64)
+}
+
+/// `process_kill(process, code) -> status`
+///
+/// Ends another process as if it had called `process_exit(code)`: its
+/// threads stop wherever they are, its handles close and its memory is
+/// released. Needs `MANAGE_PROCESS` on the handle, the same right that lets
+/// the holder load code into the process in the first place, so it grants
+/// nothing new. A process ends itself with `process_exit`.
+fn sys_process_kill(args: &Args) -> Result<i64, Error> {
+    let caller = current()?;
+    let handle = caller
+        .handles()
+        .get_checked(handle_of(args.a0), Rights::MANAGE_PROCESS)
+        .map_err(map_object_error)?;
+    let target = process_arc(handle.object())?;
+    if Arc::ptr_eq(&target, &caller) {
+        return Err(Error::InvalidArgument);
+    }
+    if target.state() == crate::task::process::ProcessState::Building {
+        return Err(Error::BadState);
+    }
+    target.terminate(args.a1 as i64);
+    Ok(0)
 }
 
 /// `thread_exit(code)` -- does not return.
@@ -521,7 +565,7 @@ fn sys_memory_map(args: &Args) -> Result<i64, Error> {
 
     let hint = if args.a5 == 0 { None } else { Some(args.a5) };
     let base = space
-        .map(vmo, args.a2, args.a3, flags, window, hint)
+        .map_with_rights(vmo, args.a2, args.a3, flags, window, hint, handle.rights())
         .map_err(|error| match error {
             crate::mm::space::SpaceError::Overlap => Error::AlreadyExists,
             crate::mm::space::SpaceError::NoSpace => Error::NoSpace,
@@ -552,6 +596,40 @@ fn sys_memory_unmap(args: &Args) -> Result<i64, Error> {
     let space = resolve_space(&process, args.a0)?;
     space.unmap(args.a1).map_err(|_| Error::NotFound)?;
     Ok(0)
+}
+
+/// `memory_unmap_range(space, address, len) -> status`
+fn sys_memory_unmap_range(args: &Args) -> Result<i64, Error> {
+    let process = current()?;
+    let space = resolve_space(&process, args.a0)?;
+    space.unmap_range(args.a1, args.a2).map_err(|_| Error::InvalidArgument)?;
+    Ok(0)
+}
+
+/// `memory_protect_range(space, address, len, flags) -> status`
+fn sys_memory_protect_range(args: &Args) -> Result<i64, Error> {
+    let process = current()?;
+    let space = resolve_space(&process, args.a0)?;
+    let flags = decode_map_flags(args.a3 as u32);
+    space.protect_range(args.a1, args.a2, flags).map_err(|error| match error {
+        crate::mm::space::SpaceError::PermissionEscalation => Error::WouldEscalate,
+        crate::mm::space::SpaceError::NotMapped => Error::NotFound,
+        _ => Error::InvalidArgument,
+    })?;
+    Ok(0)
+}
+
+/// `entropy(buf_ptr, len) -> bytes`
+///
+/// Fills up to 256 bytes per call; callers wanting more loop, as they would
+/// with Linux's `getrandom`. No capability: random bytes give no authority
+/// over anything.
+fn sys_entropy(args: &Args) -> Result<i64, Error> {
+    let len = (args.a1 as usize).min(256);
+    let mut bytes = [0u8; 256];
+    crate::entropy::fill(&mut bytes[..len]);
+    uaccess::write_bytes(args.a0, &bytes[..len])?;
+    Ok(len as i64)
 }
 
 /// `memory_protect(space, address, flags) -> status`

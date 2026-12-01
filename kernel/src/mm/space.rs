@@ -139,6 +139,10 @@ pub struct Region {
     pub flags: MapFlags,
     /// Which layout window this region lives in.
     pub window: Window,
+    /// The rights of the handle the mapping was made with: the ceiling
+    /// [`AddressSpace::protect_range`] may widen `flags` up to. A region
+    /// split in two keeps the ceiling on both halves.
+    pub rights: Rights,
 }
 
 impl Region {
@@ -227,6 +231,10 @@ impl AddressSpace {
     }
 
     /// Map `len` bytes of `vmo` into `window`, at `hint` if given.
+    ///
+    /// The mapping's permissions can later be widened no further than
+    /// `flags` itself allows; [`Self::map_with_rights`] records a higher
+    /// ceiling for a mapping made through a handle.
     pub fn map(
         &self,
         vmo: Arc<Vmo>,
@@ -235,6 +243,22 @@ impl AddressSpace {
         flags: MapFlags,
         window: Window,
         hint: Option<u64>,
+    ) -> Result<u64, SpaceError> {
+        self.map_with_rights(vmo, vmo_offset, len, flags, window, hint, flags.required_rights())
+    }
+
+    /// [`Self::map`], recording `rights` -- those of the handle the caller
+    /// mapped through -- as the ceiling for later permission changes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_with_rights(
+        &self,
+        vmo: Arc<Vmo>,
+        vmo_offset: u64,
+        len: u64,
+        flags: MapFlags,
+        window: Window,
+        hint: Option<u64>,
+        rights: Rights,
     ) -> Result<u64, SpaceError> {
         let len = align_up(len).ok_or(SpaceError::BadAddress)?; // or InvalidArgument
         if len == 0 {
@@ -263,7 +287,7 @@ impl AddressSpace {
             None => self.find_free(&regions, window, len).ok_or(SpaceError::NoSpace)?,
         };
 
-        let region = Region { base, len, vmo: vmo.clone(), vmo_offset, flags, window };
+        let region = Region { base, len, vmo: vmo.clone(), vmo_offset, flags, window, rights };
 
         if flags.contains(MapFlags::POPULATE) || flags.contains(MapFlags::DEVICE) {
             let mapper = self.mapper();
@@ -369,6 +393,92 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Remove every mapping in `[addr, addr + len)`, splitting regions that
+    /// straddle either edge. Pages outside any region are ignored, as Linux
+    /// ignores them: unmapping nothing succeeds.
+    pub fn unmap_range(&self, addr: u64, len: u64) -> Result<(), SpaceError> {
+        let end = check_range(addr, len)?;
+        let removed: Vec<Region> = {
+            let mut regions = self.regions.lock();
+            split_at(&mut regions, addr);
+            split_at(&mut regions, end);
+            let keys: Vec<u64> = regions.range(addr..end).map(|(base, _)| *base).collect();
+            keys.iter().filter_map(|base| regions.remove(base)).collect()
+        };
+        for region in &removed {
+            self.tear_down_region(region);
+        }
+        Ok(())
+    }
+
+    /// Set the permissions of every page in `[addr, addr + len)`, splitting
+    /// regions at the edges.
+    ///
+    /// Unlike [`Self::protect`], this may widen as well as narrow, but never
+    /// beyond what the handle each region was mapped through allowed: the
+    /// rule that matters is "never above the handle's rights", the same one
+    /// [`MapFlags::required_rights`] enforces when the mapping is made. The
+    /// whole range must be mapped; a hole fails the call before anything
+    /// changes.
+    pub fn protect_range(&self, addr: u64, len: u64, flags: MapFlags) -> Result<(), SpaceError> {
+        let end = check_range(addr, len)?;
+        // Only the permission bits change; how a region is backed does not.
+        let permissions = MapFlags::READ.or(MapFlags::WRITE).or(MapFlags::EXECUTE);
+        let changed: Vec<Region> = {
+            let mut regions = self.regions.lock();
+            // Validate first, so a refusal leaves everything as it was.
+            let mut cursor = addr;
+            for region in regions.range(..end).filter(|(_, r)| r.end() > addr).map(|(_, r)| r) {
+                if region.base > cursor {
+                    return Err(SpaceError::NotMapped);
+                }
+                let wanted = MapFlags((region.flags.0 & !permissions.0) | (flags.0 & permissions.0));
+                let needed = wanted.required_rights().0 & !Rights::MAP.0;
+                if region.rights.0 & needed != needed {
+                    return Err(SpaceError::PermissionEscalation);
+                }
+                cursor = region.end();
+            }
+            if cursor < end {
+                return Err(SpaceError::NotMapped);
+            }
+            split_at(&mut regions, addr);
+            split_at(&mut regions, end);
+            let mut changed = Vec::new();
+            for (_, region) in regions.range_mut(addr..end) {
+                region.flags = MapFlags((region.flags.0 & !permissions.0) | (flags.0 & permissions.0));
+                changed.push(region.clone());
+            }
+            changed
+        };
+
+        let mapper = self.mapper();
+        for region in &changed {
+            let accessible = region.flags.0 & permissions.0 != 0;
+            let page_flags = region.flags.to_page_flags(!self.is_kernel);
+            let tracked = region.vmo.kind() != VmoKind::Physical;
+            for i in 0..(region.len / PAGE_SIZE as u64) {
+                let virt = region.base + i * PAGE_SIZE as u64;
+                if accessible {
+                    // SAFETY: this space owns the mapping; absent pages are
+                    // skipped and get the new flags when they fault in.
+                    let _ = unsafe { mapper.protect(virt, page_flags) };
+                } else {
+                    // x86 has no "present but inaccessible" page for user
+                    // mode, so PROT_NONE drops the translation. The memory
+                    // object keeps the page; widening again faults it back.
+                    // SAFETY: as in `tear_down_region`.
+                    if let Some(entry) = unsafe { mapper.unmap(virt) } {
+                        if tracked && entry.is_present() {
+                            phys::decref(entry.pfn());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The region covering `addr`, if any.
     pub fn region_at(&self, addr: u64) -> Option<Region> {
         let regions = self.regions.lock();
@@ -383,6 +493,11 @@ impl AddressSpace {
         let Some(region) = self.region_at(addr) else { return false };
 
         if instruction_fetch && !region.flags.contains(MapFlags::EXECUTE) {
+            return false;
+        }
+        // A region with no access at all (a `PROT_NONE` reservation, a guard)
+        // never gets a page, however it is touched.
+        if region.flags.0 & (MapFlags::READ.0 | MapFlags::WRITE.0 | MapFlags::EXECUTE.0) == 0 {
             return false;
         }
         if write && !region.flags.contains(MapFlags::WRITE) {
@@ -467,7 +582,7 @@ impl AddressSpace {
         }
         regions.insert(
             base,
-            Region { base, len, vmo, vmo_offset: 0, flags: MapFlags(0), window },
+            Region { base, len, vmo, vmo_offset: 0, flags: MapFlags(0), window, rights: Rights(0) },
         );
         Ok(())
     }
@@ -547,6 +662,35 @@ pub fn window_bounds(window: Window) -> Option<(u64, u64)> {
         Window::KernelArena => (layout::KERNEL_ARENA_BASE, layout::KERNEL_ARENA_END),
         _ => return None,
     })
+}
+
+/// Validate a page range and return its end.
+fn check_range(addr: u64, len: u64) -> Result<u64, SpaceError> {
+    if addr % PAGE_SIZE as u64 != 0 || len == 0 {
+        return Err(SpaceError::BadAddress);
+    }
+    let len = align_up(len).ok_or(SpaceError::BadAddress)?;
+    let end = addr.checked_add(len).ok_or(SpaceError::BadAddress)?;
+    if end > layout::USER_END {
+        return Err(SpaceError::BadAddress);
+    }
+    Ok(end)
+}
+
+/// Make `addr` a region boundary: if a region straddles it, split that
+/// region into two that share its object, permissions and ceiling.
+fn split_at(regions: &mut BTreeMap<u64, Region>, addr: u64) {
+    let Some((&base, region)) = regions.range_mut(..addr).next_back() else { return };
+    if region.end() <= addr {
+        return;
+    }
+    let head = addr - base;
+    let mut tail = region.clone();
+    tail.base = addr;
+    tail.len = region.len - head;
+    tail.vmo_offset = region.vmo_offset + head;
+    region.len = head;
+    regions.insert(addr, tail);
 }
 
 fn align_up(size: u64) -> Option<u64> {

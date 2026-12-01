@@ -112,9 +112,10 @@ to copying when the volume is FAT.
 * **Rebalancing.** Deletion removes empty nodes and collapses a one-child
   root, but never merges half-empty nodes. That costs blocks, not
   correctness.
-* **Wall-clock times.** Files the host tool writes carry real times. NodeOS
-  has no wall clock yet (docs/MUSL.md, K8), so files written inside NodeOS
-  record 0 ("unknown") rather than an uptime posing as a date.
+* **Wall-clock times.** Files the host tool writes carry real times. The
+  kernel has a wall clock now (`clock_realtime`, docs/MUSL.md, K8), but the
+  filesystem service does not stamp it yet, so files written inside NodeOS
+  record 0 ("unknown").
 * **Hard links, symlinks and permissions.** There are none, by design:
   authority is the handles a process holds.
 * **A separate block-device service.** The architecture puts storage

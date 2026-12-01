@@ -208,7 +208,10 @@ fn serve(
     captured: Option<&mut Vec<u8>>,
     capture_overflow: &mut bool,
 ) {
-    let reply = match (request.kind, output, input) {
+    // Standard error is redirected with standard output, as it always was
+    // here, and shown as plain text otherwise.
+    let kind = if request.kind == proto::CONSOLE_WRITE_ERROR { proto::CONSOLE_WRITE_TEXT } else { request.kind };
+    let reply = match (kind, output, input) {
         (proto::CONSOLE_WRITE_TEXT, Some(output), _) => {
             let mut status = Ok(());
             for chunk in request.payload.chunks(32768) {
@@ -236,7 +239,7 @@ fn serve(
             }
         }
         (proto::CONSOLE_WRITE_TEXT, None, _) => match console.call_with(
-            Message::new(request.kind).with_payload(&request.payload),
+            Message::new(kind).with_payload(&request.payload),
             REQUEST_CAPACITY,
             0,
         ) {
