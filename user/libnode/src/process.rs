@@ -29,6 +29,16 @@ impl Process {
         &self.handle
     }
 
+    /// Raise interrupt bits on the process (`process_interrupt`). A program
+    /// with no upcall entry is ended, as if killed by the lowest bit's
+    /// signal; liblx programs run their signal handlers.
+    pub fn interrupt(&self, bits: u64) -> Result<(), Error> {
+        // SAFETY: scalar arguments.
+        crate::sys::ok(unsafe {
+            crate::sys::syscall2(nodeos_abi::Syscall::ProcessInterrupt, self.handle.raw().0 as u64, bits)
+        })
+    }
+
     /// Load an NXF image from a VMO into this not-yet-started process.
     pub fn load(&self, image: &crate::mem::Vmo, image_len: u64) -> Result<LoadedImageInfo, Error> {
         let mut info = LoadedImageInfo::default();

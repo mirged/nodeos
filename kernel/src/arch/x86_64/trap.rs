@@ -390,6 +390,16 @@ pub unsafe extern "C" fn trap_dispatch(frame: *mut TrapFrame) -> *mut TrapFrame 
         unsafe { super::interrupt::end_of_interrupt(vector) };
     }
 
+    if frame.from_user() {
+        // User code is preemptible anywhere: a timeslice that ran out while
+        // a program was computing ends here, not at its next syscall, which
+        // a loop that makes none would never reach. The interrupt has been
+        // acknowledged, and this is the thread's own kernel stack with no
+        // locks held, so switching away is safe.
+        crate::sched::preempt_point();
+        crate::task::upcall::deliver_pending(frame);
+    }
+
     frame as *mut TrapFrame
 }
 

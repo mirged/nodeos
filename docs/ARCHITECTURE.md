@@ -70,10 +70,10 @@ Process   AddressSpace   Vmo      Channel   Thread
 Timer     Irq            Device   Namespace   Job
 ```
 
-That is the complete list of kernel object types, and the syscall surface is 39
+That is the complete list of kernel object types, and the syscall surface is 44
 entry points (`abi/src/syscall.rs`), the last few of them -- futexes,
-page-range `unmap`/`protect`, `process_kill`, the wall clock and random bytes
--- mechanisms a C runtime's threads and memory allocator are built on
+page-range `unmap`/`protect`, `process_kill`, the wall clock, random bytes and
+upcalls into a thread's own runtime -- mechanisms a C runtime's threads and memory allocator are built on
 (docs/MUSL.md, §3). There is no `open`, `read`, `write`, `socket`, `ioctl`,
 `signal`, `fork` or `errno`.
 

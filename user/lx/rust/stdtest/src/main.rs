@@ -3,6 +3,8 @@
 //!   stdtest                run the checks below
 //!   stdtest echo           copy stdin to stdout upper-cased, note on stderr
 //!   stdtest sleep          sleep for a minute (to be killed)
+//!   stdtest overflow       overflow a thread's stack
+//!   stdtest spin           compute forever (to be interrupted with Ctrl+C)
 //!
 //! Every check prints one line starting with its name; scripts/run-lua-test.sh
 //! greps for them.
@@ -22,6 +24,21 @@ fn main() {
         Some("sleep") => {
             thread::sleep(Duration::from_secs(60));
             return;
+        }
+        Some("overflow") => {
+            fn recurse(depth: u64) -> u64 {
+                let buffer = std::hint::black_box([depth; 64]);
+                recurse(depth + 1) + buffer[0]
+            }
+            thread::spawn(|| recurse(0)).join().unwrap();
+            return;
+        }
+        Some("spin") => {
+            println!("spin: spinning");
+            let mut x = 0u64;
+            loop {
+                x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+            }
         }
         _ => {}
     }
@@ -154,6 +171,16 @@ fn main() {
     let status = sleeper.wait().unwrap();
     use std::os::unix::process::ExitStatusExt;
     println!("kill: signal={:?}", status.signal());
+
+    // A stack overflow is caught, reported and turned into an abort, as on
+    // Linux: the guard page faults, the fault becomes SIGSEGV on the
+    // thread's alternate stack, and std's handler recognises the address.
+    let output = Command::new(&me).arg("overflow").output().unwrap();
+    println!(
+        "overflow: reported={} signal={:?}",
+        String::from_utf8_lossy(&output.stderr).contains("has overflowed its stack"),
+        output.status.signal()
+    );
 
     println!("rust done");
 }

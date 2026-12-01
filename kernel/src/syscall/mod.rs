@@ -58,6 +58,7 @@ fn map_channel_error(error: ChannelError) -> Error {
         ChannelError::Empty => Error::ShouldWait,
         ChannelError::Full => Error::ShouldRetry,
         ChannelError::TimedOut => Error::TimedOut,
+        ChannelError::Interrupted => Error::Interrupted,
         ChannelError::Message(_) => Error::InvalidArgument,
     }
 }
@@ -108,10 +109,12 @@ pub unsafe extern "C" fn syscall_dispatch(frame: *mut TrapFrame) -> *mut TrapFra
         Err(error) => error.to_raw() as u64,
     };
 
-    // The only place kernel code voluntarily gives up the CPU on the way back
-    // to userspace. Preemption requested by a timer interrupt is serviced here,
-    // on this thread's own kernel stack, where blocking is safe.
+    // Preemption requested by a timer interrupt is serviced here, on this
+    // thread's own kernel stack, where blocking is safe.
     sched::preempt_point();
+    // Interrupt bits raised while the thread was in the kernel (or by the
+    // syscall itself) divert it to its runtime on the way out.
+    crate::task::upcall::deliver_pending(frame);
 
     frame as *mut TrapFrame
 }
@@ -169,6 +172,25 @@ fn dispatch(syscall: Syscall, args: &Args, frame: &mut TrapFrame) -> Result<i64,
         Syscall::ProcessKill => sys_process_kill(args),
         Syscall::ClockRealtime => Ok(time::realtime_ns() as i64),
         Syscall::Entropy => sys_entropy(args),
+
+        Syscall::UpcallRegister => {
+            if args.a0 >= crate::mm::layout::USER_END {
+                return Err(Error::InvalidArgument);
+            }
+            current()?.set_upcall_entry(args.a0);
+            Ok(0)
+        }
+        Syscall::UpcallReturn => crate::task::upcall::resume(frame, args.a0),
+        Syscall::ThreadInterrupt => sys_thread_interrupt(args),
+        Syscall::ProcessInterrupt => sys_process_interrupt(args),
+        Syscall::ThreadSetAltStack => {
+            let (base, size) = (args.a0, args.a1);
+            if size != 0 && base.checked_add(size).is_none_or(|end| end > crate::mm::layout::USER_END) {
+                return Err(Error::InvalidArgument);
+            }
+            sched::current_thread().ok_or(Error::BadState)?.set_altstack(base, size);
+            Ok(0)
+        }
     }
 }
 
@@ -421,6 +443,50 @@ fn sys_process_kill(args: &Args) -> Result<i64, Error> {
         return Err(Error::BadState);
     }
     target.terminate(args.a1 as i64);
+    Ok(0)
+}
+
+/// `thread_interrupt(thread, bits) -> status`
+///
+/// The invalid handle means the calling thread. Needs `MANAGE_THREAD`.
+fn sys_thread_interrupt(args: &Args) -> Result<i64, Error> {
+    let caller = current()?;
+    let thread = if args.a0 == 0 {
+        sched::current_thread().ok_or(Error::BadState)?
+    } else {
+        let handle = caller
+            .handles()
+            .get_checked(handle_of(args.a0), Rights::MANAGE_THREAD)
+            .map_err(map_object_error)?;
+        thread_arc(handle.object())?
+    };
+    if thread.state() == crate::task::ThreadState::Dead {
+        return Err(Error::BadState);
+    }
+    let process = thread.process().ok_or(Error::BadState)?;
+    crate::task::upcall::interrupt_thread(&process, &thread, args.a1);
+    Ok(0)
+}
+
+/// `process_interrupt(process, bits) -> status`
+///
+/// The invalid handle means the calling process. Needs `MANAGE_PROCESS`:
+/// the right that can already end the process outright.
+fn sys_process_interrupt(args: &Args) -> Result<i64, Error> {
+    let caller = current()?;
+    let target = if args.a0 == 0 {
+        caller.clone()
+    } else {
+        let handle = caller
+            .handles()
+            .get_checked(handle_of(args.a0), Rights::MANAGE_PROCESS)
+            .map_err(map_object_error)?;
+        process_arc(handle.object())?
+    };
+    if target.is_dying() || target.state() == crate::task::process::ProcessState::Building {
+        return Err(Error::BadState);
+    }
+    crate::task::upcall::interrupt_process(&target, args.a1);
     Ok(0)
 }
 
@@ -1159,7 +1225,7 @@ fn sys_wait(args: &Args) -> Result<i64, Error> {
             .iter()
             .enumerate()
             .any(|(index, item)| objects[index].header().signals().get().0 & item.wanted != 0);
-        if !raised {
+        if !raised && !thread.upcall_pending() {
             if deadline != 0 {
                 // Two things can end this wait -- a signal or the clock -- so
                 // the thread is registered with both and blocks once. Spinning
@@ -1178,10 +1244,19 @@ fn sys_wait(args: &Args) -> Result<i64, Error> {
         for object in &objects {
             object.header().signals().queue().unpark(&thread);
         }
+        if thread.upcall_pending() {
+            uaccess::write_array(args.a0, &items)?;
+            return Err(Error::Interrupted);
+        }
     }
 }
 
-/// `object_signal(handle, set, clear) -> status`
+/// `object_signal(handle, set, clear, options) -> status`
+///
+/// With bit 0 of `options`, the bits change on a channel's *peer* endpoint
+/// instead: how a server tells its client something without a message the
+/// client would have to be receiving (the console raising Ctrl+C on the
+/// shell's end).
 fn sys_object_signal(args: &Args) -> Result<i64, Error> {
     let process = current()?;
     let handle = process
@@ -1193,6 +1268,12 @@ fn sys_object_signal(args: &Args) -> Result<i64, Error> {
     // would make every `wait` untrustworthy.
     let set = Signals(args.a1 as u32).and(Signals::USER_MASK);
     let clear = Signals(args.a2 as u32).and(Signals::USER_MASK);
+    if args.a3 & 1 != 0 {
+        let channel = object_arc::<Channel>(handle.object())?;
+        let peer = channel.peer().ok_or(Error::PeerClosed)?;
+        peer.header().signals().update(set, clear);
+        return Ok(0);
+    }
     handle.object().header().signals().update(set, clear);
     Ok(0)
 }

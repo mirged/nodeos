@@ -183,6 +183,13 @@ pub struct Thread {
     /// thread's value on a switch. A C runtime keeps its thread control block
     /// here -- musl reads `%fs:0` for `errno` and `pthread_self`.
     fs_base: AtomicU64,
+    /// Interrupt bits raised by `thread_interrupt`/`process_interrupt` and
+    /// not yet delivered: the next return to user mode diverts the thread to
+    /// its process's upcall entry with them (`task::upcall`).
+    upcall_pending: AtomicU64,
+    /// An alternate stack for upcalls, `(base, size)`, or size 0 for none.
+    altstack_base: AtomicU64,
+    altstack_size: AtomicU64,
 }
 
 // SAFETY: `saved_rsp` is only touched by the scheduler, with interrupts
@@ -199,6 +206,33 @@ impl Thread {
     /// loading it into the MSR if this thread is the one running.
     pub fn set_fs_base(&self, value: u64) {
         self.fs_base.store(value, Ordering::Relaxed);
+    }
+
+    /// Raise interrupt bits for delivery on the next return to user mode.
+    pub fn raise_upcall(&self, bits: u64) {
+        self.upcall_pending.fetch_or(bits, Ordering::AcqRel);
+    }
+
+    /// Whether interrupt bits are waiting: a blocking call should end early.
+    pub fn upcall_pending(&self) -> bool {
+        self.upcall_pending.load(Ordering::Acquire) != 0
+    }
+
+    /// Take every pending interrupt bit.
+    pub fn take_upcall(&self) -> u64 {
+        self.upcall_pending.swap(0, Ordering::AcqRel)
+    }
+
+    /// The alternate upcall stack, `(base, size)`; size 0 means none.
+    pub fn altstack(&self) -> (u64, u64) {
+        (self.altstack_base.load(Ordering::Relaxed), self.altstack_size.load(Ordering::Relaxed))
+    }
+
+    /// Set (or, with size 0, remove) the alternate upcall stack.
+    pub fn set_altstack(&self, base: u64, size: u64) {
+        self.altstack_size.store(0, Ordering::Relaxed);
+        self.altstack_base.store(base, Ordering::Relaxed);
+        self.altstack_size.store(size, Ordering::Relaxed);
     }
 
     /// Create a thread that will run `entry` inside `process`.
@@ -258,6 +292,9 @@ impl Thread {
             timeslice_ns: AtomicU64::new(0),
             wake_pending: AtomicBool::new(false),
             fs_base: AtomicU64::new(0),
+            upcall_pending: AtomicU64::new(0),
+            altstack_base: AtomicU64::new(0),
+            altstack_size: AtomicU64::new(0),
         });
         thread.header.set_name(name);
         process.add_thread(&thread);
@@ -286,6 +323,9 @@ impl Thread {
             timeslice_ns: AtomicU64::new(0),
             wake_pending: AtomicBool::new(false),
             fs_base: AtomicU64::new(0),
+            upcall_pending: AtomicU64::new(0),
+            altstack_base: AtomicU64::new(0),
+            altstack_size: AtomicU64::new(0),
         });
         thread.header.set_name(name);
         process.add_thread(&thread);

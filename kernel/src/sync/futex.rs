@@ -80,6 +80,9 @@ pub fn wait(addr: u64, expected: u32, deadline_ns: u64) -> Result<i64, Error> {
     let key = key_of(addr)?;
     let thread = sched::current_thread().ok_or(Error::BadState)?;
 
+    if thread.upcall_pending() {
+        return Err(Error::Interrupted);
+    }
     park(key, &thread);
     let current = match uaccess::read_struct::<u32>(addr) {
         Ok(value) => value,
@@ -104,6 +107,9 @@ pub fn wait(addr: u64, expected: u32, deadline_ns: u64) -> Result<i64, Error> {
         time::cancel_sleep(&thread);
     }
     let not_woken = unpark(key, &thread);
+    if not_woken && thread.upcall_pending() {
+        return Err(Error::Interrupted);
+    }
     if not_woken && deadline_ns != 0 && time::now_ns() >= deadline_ns {
         return Err(Error::TimedOut);
     }

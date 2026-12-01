@@ -63,6 +63,7 @@ fn start(mut env: Env) -> i32 {
     while let Some(handle) = env.take_extra(0) {
         session.push(handle);
     }
+    crate::signal::init();
     crate::fs::init(session.first().map(|h| h.raw().0), session.get(1).map(|h| h.raw().0), env.var("PWD"));
     // The launcher puts the network channel last, and only when it granted the
     // NETWORK capability: a program the shell started with no network service

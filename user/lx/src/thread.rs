@@ -42,6 +42,9 @@ struct Record {
     tid: i32,
     /// `CLONE_CHILD_CLEARTID` / `set_tid_address`: cleared and woken at exit.
     ctid: u64,
+    /// The NodeOS thread, for `tkill` from another thread; 0 for the main
+    /// thread, which nobody holds a handle to.
+    handle: u32,
 }
 
 static THREADS: SpinLock<Vec<Record>> = SpinLock::new(Vec::new());
@@ -50,7 +53,7 @@ static NEXT_TID: AtomicI32 = AtomicI32::new(1000);
 static LIVE: AtomicUsize = AtomicUsize::new(1);
 
 /// The calling thread's thread pointer, or 0 before TLS is set up.
-fn thread_pointer() -> u64 {
+pub(crate) fn thread_pointer() -> u64 {
     let tp: u64;
     // A thread with no FS base yet (the main thread before musl's
     // `__init_tp`) would fault reading `%fs:0`; liblx records the main
@@ -78,7 +81,7 @@ pub fn set_tid_address(ctid: u64) -> i64 {
         record.ctid = ctid;
         return record.tid as i64;
     }
-    threads.push(Record { tp, tid: MAIN_TID, ctid });
+    threads.push(Record { tp, tid: MAIN_TID, ctid, handle: 0 });
     MAIN_TID as i64
 }
 
@@ -184,8 +187,9 @@ pub unsafe extern "C" fn clone_thread(func: u64, stack: u64, flags: u64, arg: u6
     }
 
     // Recorded before the thread can run: it may exit before
-    // `thread_create` even returns here.
-    THREADS.lock().push(Record { tp, tid, ctid });
+    // `thread_create` even returns here. Its signal mask is ours.
+    crate::signal::inherit(tp);
+    THREADS.lock().push(Record { tp, tid, ctid, handle: 0 });
     LIVE.fetch_add(1, Ordering::AcqRel);
 
     // SAFETY: scalar arguments; the invalid handle is this process, and a
@@ -193,10 +197,16 @@ pub unsafe extern "C" fn clone_thread(func: u64, stack: u64, flags: u64, arg: u6
     let raw = unsafe { libnode::sys::syscall4(Syscall::ThreadCreate, 0, __lx_thread_entry as unsafe extern "C" fn() as usize as u64, sp, 0) };
     match libnode::sys::status(raw) {
         Ok(handle) => {
-            // The thread keeps itself alive; this process never needs to
-            // name it, so the handle is not kept.
-            // SAFETY: scalar argument.
-            unsafe { libnode::sys::syscall1(Syscall::CapabilityClose, handle as u64) };
+            // Kept for `tkill`. If the thread has already gone, nobody will
+            // close it at exit, so close it now.
+            let mut threads = THREADS.lock();
+            match threads.iter_mut().find(|r| r.tid == tid) {
+                Some(record) => record.handle = handle as u32,
+                // SAFETY: scalar argument.
+                None => unsafe {
+                    libnode::sys::syscall1(Syscall::CapabilityClose, handle as u64);
+                },
+            }
             tid as i64
         }
         Err(error) => {
@@ -214,13 +224,22 @@ pub unsafe extern "C" fn clone_thread(func: u64, stack: u64, flags: u64, arg: u6
 /// Returns whether it was the last thread, too.
 fn retire() -> (u64, bool) {
     let tp = thread_pointer();
-    let ctid = {
+    crate::signal::release();
+    let (ctid, handle) = {
         let mut threads = THREADS.lock();
         match threads.iter().position(|r| r.tp == tp) {
-            Some(index) => threads.swap_remove(index).ctid,
-            None => 0,
+            Some(index) => {
+                let record = threads.swap_remove(index);
+                (record.ctid, record.handle)
+            }
+            None => (0, 0),
         }
     };
+    if handle != 0 {
+        // SAFETY: scalar argument; the handle names this very thread, which
+        // keeps running until it exits.
+        unsafe { libnode::sys::syscall1(Syscall::CapabilityClose, handle as u64) };
+    }
     let last = LIVE.fetch_sub(1, Ordering::AcqRel) == 1;
     (ctid, last)
 }
@@ -253,6 +272,45 @@ pub extern "C" fn __lx_unmapself(base: u64, size: u64) -> ! {
     // SAFETY: `base..base+size` is this thread's own stack mapping, which
     // nothing uses once `__lx_final_exit` has switched to registers only.
     unsafe { __lx_final_exit(ctid, base, size) }
+}
+
+/// `tkill(tid, signal)`: this thread, another thread of this process, or
+/// the main thread (through the process, whose first thread it is).
+pub fn kill(tid: i32, signal: i32) -> i64 {
+    if !crate::signal::valid(signal) {
+        return -EINVAL;
+    }
+    if tid as i64 == gettid() {
+        if signal != 0 {
+            crate::signal::raise_here(signal);
+        }
+        return 0;
+    }
+    let handle = {
+        let threads = THREADS.lock();
+        match threads.iter().find(|r| r.tid == tid) {
+            Some(record) => record.handle,
+            None if tid == MAIN_TID => 0,
+            None => return -ESRCH,
+        }
+    };
+    if signal == 0 {
+        return 0;
+    }
+    let bits = 1u64 << signal;
+    // SAFETY: scalar arguments.
+    let raw = unsafe {
+        if handle != 0 {
+            libnode::sys::syscall2(Syscall::ThreadInterrupt, handle as u64, bits)
+        } else {
+            libnode::sys::syscall2(Syscall::ProcessInterrupt, 0, bits)
+        }
+    };
+    match libnode::sys::status(raw) {
+        Ok(_) => 0,
+        Err(Error::BadState) => -ESRCH,
+        Err(error) => -from_error(error),
+    }
 }
 
 // ---------------------------------------------------------------------------

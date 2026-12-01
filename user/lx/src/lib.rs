@@ -31,6 +31,7 @@ mod fs;
 mod mm;
 mod net;
 mod relay;
+mod signal;
 mod spawn;
 mod start;
 mod thread;
@@ -60,6 +61,9 @@ mod nr {
     pub const BRK: i64 = 12;
     pub const RT_SIGACTION: i64 = 13;
     pub const RT_SIGPROCMASK: i64 = 14;
+    pub const PAUSE: i64 = 34;
+    pub const RT_SIGPENDING: i64 = 127;
+    pub const RT_SIGSUSPEND: i64 = 130;
     pub const IOCTL: i64 = 16;
     pub const PREAD64: i64 = 17;
     pub const PWRITE64: i64 = 18;
@@ -166,8 +170,24 @@ mod nr {
 /// wrong one faults this process, as it would on Linux.
 #[no_mangle]
 pub unsafe extern "C" fn __lx_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
-    // SAFETY: forwarded contract.
-    unsafe { dispatch(n, a, b, c, d, e, f) }
+    // While liblx runs, signals wait (signal.rs): it may hold locks a
+    // handler would need. They run on the way out, and an interrupted call
+    // starts again if every handler asked for SA_RESTART.
+    loop {
+        let slot = signal::enter();
+        // SAFETY: forwarded contract.
+        let result = unsafe { dispatch(n, a, b, c, d, e, f) };
+        let restart = signal::leave(slot, result == -EINTR);
+        if !(restart && restartable(n)) {
+            return result;
+        }
+    }
+}
+
+/// Calls `SA_RESTART` restarts. Sleeps and waits for a signal never are,
+/// as on Linux.
+fn restartable(n: i64) -> bool {
+    !matches!(n, nr::NANOSLEEP | nr::CLOCK_NANOSLEEP | nr::PAUSE | nr::RT_SIGSUSPEND | nr::POLL | nr::PPOLL)
 }
 
 unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
@@ -272,7 +292,7 @@ unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i6
             nr::CLOCK_GETRES => clock_getres(b as *mut i64),
             nr::GETTIMEOFDAY => gettimeofday(a as *mut i64),
             nr::TIME => time(a as *mut i64),
-            nr::NANOSLEEP => nanosleep(a as *const i64),
+            nr::NANOSLEEP => nanosleep(a as *const i64, b as *mut i64),
             nr::CLOCK_NANOSLEEP => clock_nanosleep(a as i32, b as i32, c as *const i64),
             nr::SCHED_YIELD => {
                 libnode::yield_now();
@@ -282,18 +302,21 @@ unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i6
             // Signals are not delivered (docs/MUSL.md, phase 5); recording
             // the disposition and the mask is all a single-threaded program
             // that never receives one can observe.
-            nr::RT_SIGACTION => rt_sigaction(b as *const u8, c as *mut u8),
-            nr::RT_SIGPROCMASK => rt_sigprocmask(c as *mut u64),
-            nr::SIGALTSTACK => 0,
-            nr::KILL => {
-                if a > 0 && a != PID {
-                    spawn::kill(a as i32, b as i32)
+            nr::RT_SIGACTION => signal::sigaction(a as i32, b as *const u64, c as *mut u64),
+            nr::RT_SIGPROCMASK => signal::sigprocmask(a as i32, b as *const u64, c as *mut u64),
+            nr::RT_SIGPENDING => signal::sigpending(a as *mut u64),
+            nr::RT_SIGSUSPEND => signal::sigsuspend(a as *const u64),
+            nr::PAUSE => signal::sigsuspend(core::ptr::null()),
+            nr::SIGALTSTACK => signal::sigaltstack(a as *const u64, b as *mut u64),
+            nr::KILL => kill(a as i32, b as i32),
+            nr::TKILL => thread::kill(a as i32, b as i32),
+            nr::TGKILL => {
+                if a as i64 != PID {
+                    -ESRCH
                 } else {
-                    kill(b as i32)
+                    thread::kill(b as i32, c as i32)
                 }
             }
-            nr::TKILL => kill(b as i32),
-            nr::TGKILL => kill(c as i32),
 
             // Programs start programs through posix_spawn, whose
             // clone(CLONE_VM|CLONE_VFORK) reaches spawn.rs through musl's
@@ -364,8 +387,14 @@ unsafe fn arch_prctl(code: i32, value: u64) -> i64 {
             let raw = unsafe { libnode::sys::syscall2(Syscall::ThreadSetFsBase, 0, value) };
             match libnode::sys::ok(raw) {
                 Ok(()) => {
+                    // The main thread's signal state was keyed by "no
+                    // thread pointer yet"; it has one now.
+                    let first = !FS_BASE_SET.load(Ordering::Acquire);
                     FS_BASE.store(value, Ordering::Relaxed);
                     FS_BASE_SET.store(true, Ordering::Release);
+                    if first {
+                        signal::rekey(0, thread::thread_pointer());
+                    }
                     0
                 }
                 Err(error) => -errno::from_error(error),
@@ -402,13 +431,19 @@ pub(crate) fn exit(code: i32) -> ! {
     libnode::exit(code)
 }
 
-fn kill(signal: i32) -> i64 {
-    // The only process a program can name is itself, and the only signals
-    // whose effect can be honoured without delivery are the fatal defaults.
-    match signal {
-        0 => 0,
-        _ => exit(128 + signal),
+/// `kill(pid, signal)`: this process (its own pid, 0 for its group, -1 for
+/// everything it may signal), or a child it started.
+fn kill(pid: i32, signal: i32) -> i64 {
+    if !signal::valid(signal) {
+        return -EINVAL;
     }
+    if pid > 0 && pid as i64 != PID {
+        return spawn::kill(pid, signal);
+    }
+    if signal != 0 {
+        signal::raise_process(signal);
+    }
+    0
 }
 
 /// `sysinfo`. GCC sizes its garbage collector from the physical memory it
@@ -457,28 +492,6 @@ unsafe fn getrandom(out: *mut u8, len: usize) -> i64 {
     // SAFETY: the Linux contract: `out` has `len` writable bytes.
     fill_random(unsafe { core::slice::from_raw_parts_mut(out, len) });
     len as i64
-}
-
-// ---------------------------------------------------------------------------
-// Signals (recorded, never delivered)
-// ---------------------------------------------------------------------------
-
-unsafe fn rt_sigaction(_new: *const u8, old: *mut u8) -> i64 {
-    if !old.is_null() {
-        // `struct k_sigaction`: handler, flags, restorer, mask. All zero is
-        // SIG_DFL with nothing blocked, which is the truth.
-        // SAFETY: the Linux contract: `old` has room for one k_sigaction.
-        unsafe { core::ptr::write_bytes(old, 0, 32) };
-    }
-    0
-}
-
-unsafe fn rt_sigprocmask(old: *mut u64) -> i64 {
-    if !old.is_null() {
-        // SAFETY: the Linux contract: `old` points at a sigset.
-        unsafe { old.write(0) };
-    }
-    0
 }
 
 // ---------------------------------------------------------------------------
@@ -548,11 +561,22 @@ unsafe fn time(out: *mut i64) -> i64 {
     seconds
 }
 
-unsafe fn nanosleep(request: *const i64) -> i64 {
+unsafe fn nanosleep(request: *const i64, remaining: *mut i64) -> i64 {
     // SAFETY: the Linux contract: `request` points at a timespec.
     let ns = unsafe { request.read() as u64 * 1_000_000_000 + request.add(1).read() as u64 };
-    sleep_until(libnode::clock_ns().saturating_add(ns));
-    0
+    let deadline = libnode::clock_ns().saturating_add(ns);
+    if sleep_until(deadline) {
+        return 0;
+    }
+    if !remaining.is_null() {
+        let left = deadline.saturating_sub(libnode::clock_ns());
+        // SAFETY: the Linux contract: `remaining` points at a timespec.
+        unsafe {
+            remaining.write((left / 1_000_000_000) as i64);
+            remaining.add(1).write((left % 1_000_000_000) as i64);
+        }
+    }
+    -EINTR
 }
 
 unsafe fn clock_nanosleep(clock: i32, flags: i32, request: *const i64) -> i64 {
@@ -568,8 +592,11 @@ unsafe fn clock_nanosleep(clock: i32, flags: i32, request: *const i64) -> i64 {
     } else {
         ns
     };
-    sleep_until(deadline);
-    0
+    if sleep_until(deadline) {
+        0
+    } else {
+        -EINTR
+    }
 }
 
 /// `ppoll`'s timeout is a `timespec`; `poll`'s is milliseconds.
@@ -587,14 +614,19 @@ unsafe fn ppoll_timeout(request: *const i64) -> i32 {
     }
 }
 
-pub(crate) fn sleep_until(deadline: u64) {
+/// Sleep until the monotonic clock reaches `deadline`. Returns `false` if a
+/// signal cut the sleep short.
+pub(crate) fn sleep_until(deadline: u64) -> bool {
     // A futex nobody wakes, with a deadline: the kernel parks the thread on
     // its sleeper list, so a sleeping program costs nothing until it is due.
     static NEVER: AtomicU64 = AtomicU64::new(0);
     while libnode::clock_ns() < deadline {
         let word = &NEVER as *const AtomicU64 as u64;
-        if thread::wait(word, 0, deadline) == -ENOSYS {
-            libnode::yield_now();
+        match thread::wait(word, 0, deadline) {
+            result if result == -EINTR => return false,
+            result if result == -ENOSYS => libnode::yield_now(),
+            _ => {}
         }
     }
+    true
 }

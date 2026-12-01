@@ -113,6 +113,7 @@ fn run_inner(
             }
         }
     }
+    crate::clear_interrupt(console);
     let (served, handed) = Channel::create()?;
     let launched =
         libnode::session::launch(&handed, fs, display, audio, network, path, args, environment);
@@ -141,6 +142,7 @@ fn run_inner(
                 observed: 0,
                 _reserved: 0,
             },
+            WaitItem { handle: console.handle().raw(), wanted: proto::CONSOLE_INTERRUPT_SIGNAL, observed: 0, _reserved: 0 },
         ];
         if libnode::wait(&mut items, 0).is_err() {
             break;
@@ -165,6 +167,7 @@ fn run_inner(
         if items[1].observed & Signals::PROCESS_TERMINATED.0 != 0 {
             break;
         }
+        crate::forward_interrupt(console, &process, items[2].observed);
     }
     if let Some(output) = output {
         finish(fs, output);

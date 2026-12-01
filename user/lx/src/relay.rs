@@ -141,13 +141,13 @@ pub fn wait_items() -> Vec<(HandleValue, Signals)> {
 
 /// Block until a child has a request for this process, or `deadline_ns`
 /// (monotonic; 0 means none) passes. Returns at once if there are no
-/// children to serve.
-pub fn wait(deadline_ns: u64) {
+/// children to serve. Returns `true` if a signal cut the wait short.
+pub fn wait(deadline_ns: u64) -> bool {
     let items = wait_items();
     if items.is_empty() {
-        return;
+        return false;
     }
-    let _ = libnode::wait::wait_any(&items, deadline_ns);
+    matches!(libnode::wait::wait_any(&items, deadline_ns), Err(Error::Interrupted))
 }
 
 /// Answer every request children have made so far, without blocking for

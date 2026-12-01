@@ -52,6 +52,9 @@ pub enum Error {
     Cancelled = 21,
     /// A resource limit was exceeded.
     LimitExceeded = 22,
+    /// A blocking call ended early because the thread was interrupted
+    /// (`thread_interrupt`); its upcall runs on the way back to userspace.
+    Interrupted = 23,
 }
 
 impl Error {
@@ -87,6 +90,7 @@ impl Error {
             19 => Self::BadImage,
             20 => Self::CapabilityDenied,
             21 => Self::Cancelled,
+            23 => Self::Interrupted,
             _ => Self::LimitExceeded,
         })
     }
@@ -116,6 +120,7 @@ impl Error {
             Self::CapabilityDenied => "required capability not granted",
             Self::Cancelled => "cancelled",
             Self::LimitExceeded => "limit exceeded",
+            Self::Interrupted => "interrupted",
         }
     }
 }

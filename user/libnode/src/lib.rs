@@ -108,6 +108,15 @@ impl Handle {
         sys::status(raw).map(|_| nodeos_abi::Signals(item.observed))
     }
 
+    /// Raise `set` and lower `clear` (user signal bits only) on this object,
+    /// or with `peer`, on the other end of the channel it names.
+    pub fn signal(&self, set: u32, clear: u32, peer: bool) -> Result<(), Error> {
+        // SAFETY: scalar arguments.
+        sys::ok(unsafe {
+            sys::syscall4(nodeos_abi::Syscall::ObjectSignal, self.0 .0 as u64, set as u64, clear as u64, peer as u64)
+        })
+    }
+
     /// Ask the kernel what this handle is.
     pub fn query(&self) -> Result<nodeos_abi::types::HandleInfo, Error> {
         let mut info = nodeos_abi::types::HandleInfo::default();

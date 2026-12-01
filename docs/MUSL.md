@@ -29,7 +29,9 @@ QEMU.
 | Spawn: `posix_spawn` (`clone(CLONE_VM\|CLONE_VFORK)`), `execve`, `wait4`, in-process pipes | `user/lx/src/spawn.rs` | done: GCC's driver runs `cc1`, `as`, `collect2` and `ld` (`docs/GCC.md`) |
 | A child's standard streams as pipes, files or `/dev/null` in the parent | `user/lx/src/relay.rs` | done: the parent serves the child's console channel (§4.3) |
 | K5: `memory_unmap_range`, `memory_protect_range` (syscalls 35, 36) | `kernel/src/mm/space.rs`, `user/lx/src/mm.rs` | done: page-granular `munmap`, `mprotect` widening up to the handle's rights |
-| K4, K6, K7: copying `fork`, asynchronous signals | | not started |
+| K7: upcalls (`upcall_register`, `upcall_return`, `thread_interrupt`, `process_interrupt`, `thread_set_altstack`, syscalls 40-44); user code preempted by the timer | `kernel/src/task/upcall.rs`, `arch/x86_64/trap.rs` | done |
+| Signals: `sigaction`, masks, `sigsuspend`, `sigaltstack`, faults as `SIGSEGV`/`SIGFPE`/..., `kill` and `tkill`, Ctrl+C as `SIGINT` | `user/lx/src/signal.rs`, `user/console/`, `user/shell/` | done |
+| K4, K6: copying `fork` | | not started |
 | K8: `clock_realtime` (CMOS RTC at boot), `entropy` (ChaCha20 seeded from RDSEED/RDRAND and TSC jitter) (syscalls 38, 39) | `kernel/src/time.rs`, `kernel/src/entropy.rs` | done |
 | Sockets: AF_INET TCP/UDP through the network service (`docs/NET.md`) | `user/lx/src/net.rs`, `user/net/` | done: curl 8.11 over HTTP |
 | Raw-mode terminal input and line-editor escape sequences | `user/lx/src/fs.rs`, `user/libdraw/src/text.rs` | done: kirc 1.2.2 talks IRC over the network |
@@ -175,7 +177,7 @@ NodeOS for something different:
 | Files and stdio | `open read write writev close stat lstat fstat lseek getdents64 fcntl dup2 pipe mkdir rmdir rename unlink sendfile ioctl umask getcwd` | yes, over channels; filesystem protocol gaps below |
 | Threads | `clone futex set_tid_address arch_prctl exit` | yes, with TLS and futex in the kernel (K1, K2) |
 | Processes | `fork execve wait4 exit_group getpid getppid kill` | partly; `fork` needs K6 |
-| Signals | `rt_sigaction rt_sigprocmask rt_sigreturn rt_sigsuspend` | cooperative delivery yes; asynchronous delivery needs K7 |
+| Signals | `rt_sigaction rt_sigprocmask rt_sigreturn rt_sigsuspend` | yes, with K7 |
 | Identity | `getuid getgid setuid setgid uname` | yes, as constants |
 
 The rest of this document works through those groups in that order. It is also
@@ -253,7 +255,16 @@ handler already does copy-on-write, so this is mostly bookkeeping. This one
 primitive is what lets `fork` be implemented in userspace (§4.3) and keeps
 "processes are built, not cloned" true at the kernel level.
 
-**K7. Interrupting a thread (phase 5).** `thread_interrupt(thread, upcall_pc)`
+**K7. Interrupting a thread (phase 5). Done** as upcalls (`task/upcall.rs`):
+a process registers one entry with `upcall_register`; `thread_interrupt` and
+`process_interrupt` raise interrupt bits on a thread; on its next return to
+user mode the kernel writes an `UpcallFrame` (every general register) on its
+stack or its `thread_set_altstack` stack and resumes it at the entry, and
+`upcall_return` puts the registers back. A process with no entry is ended by
+an interrupt, with the lowest bit as the signal. For a thread in a compute
+loop to reach "its next return to user mode", the timer interrupt now
+preempts user code; before, the kernel rescheduled only on syscall exit. The
+original plan, for reference: `thread_interrupt(thread, upcall_pc)`
 saves the target's user register state where its own runtime can find it and
 resumes it at `upcall_pc`. If the thread is blocked, its syscall returns
 `Interrupted` first. This is the only way to deliver a signal to a thread that
@@ -488,7 +499,27 @@ With K1 and K2:
 
 Delivery comes in two strengths.
 
-**Cooperative (phase 3).** Each process has a signal channel (from `proc`, or
+**As built** (`user/lx/src/signal.rs`): asynchronous delivery through K7's
+upcalls, so the channel-based cooperative design below was not needed. Bit
+`n` of the kernel's interrupt bits is signal `n`. A signal raised on the
+thread itself (`raise`, `kill(getpid())`) needs no kernel at all. Handlers run
+only where the interrupted code holds no liblx lock: in the upcall when the
+thread was in program code, and otherwise on the way out of `__lx_syscall`,
+which the interrupt reaches promptly because the kernel ends the blocking
+call it was in with `Interrupted` (`EINTR`, restarted under `SA_RESTART`).
+Faults arrive as upcalls too and become `SIGSEGV`, `SIGFPE`, `SIGILL`,
+`SIGBUS` or `SIGTRAP` with `si_addr`, and handlers see and may change the
+interrupted registers through `ucontext_t` (`gregs`). The upcall entry saves
+and restores x87/SSE state itself. Ctrl+C: the console, when nobody is
+reading raw keys, abandons any line being read and raises
+`CONSOLE_INTERRUPT_SIGNAL` on the shell's end of its channel; the shell,
+waiting for its foreground program, sends it `SIGINT` with
+`process_interrupt`. Not done: `alarm`/`setitimer`, `sigqueue` payloads,
+process groups (Ctrl+C reaches the shell's direct child only), and
+`SA_ONSTACK` per signal: every upcall uses the alternate stack once a thread
+has one.
+
+**Cooperative (phase 3, superseded).** Each process has a signal channel (from `proc`, or
 from the parent before `proc` exists). Every blocking call in liblx (`read`
 on a tty or pipe, `wait4`, `poll`, `nanosleep`, `futex`) waits on its own
 handle *and* the signal channel. When a signal arrives, liblx runs the handler
@@ -605,11 +636,10 @@ when the target is installed. What works: threads, `Mutex`, `Condvar` (with
 timeouts), `mpsc`, `Barrier`, scoped threads, `thread::sleep`, `Instant` and
 `SystemTime` (the RTC), `HashMap`'s random keys, `std::fs`, and
 `std::process::Command` with inherited, piped or null standard streams,
-`wait`, `kill` and `output`. What does not: anything that needs a copying
-`fork` (std uses `posix_spawn` instead whenever it can), signal handlers, and
-the stack-overflow message -- a thread that overflows its stack faults the
-process, which ends with signal 11 rather than printing that it overflowed
-(K7).
+`wait`, `kill` and `output`, and the stack-overflow report: a thread that
+overruns its guard page prints "has overflowed its stack" and aborts, as on
+Linux. What does not: anything that needs a copying `fork` (std uses
+`posix_spawn` instead whenever it can).
 
 ---
 
@@ -648,6 +678,10 @@ instruction is, never by the number in `rax`.
 ---
 
 ## 7. Phases
+
+[HOI4.md](HOI4.md) turns phases 6 and 7 toward one concrete target, the
+unmodified glibc build of Hearts of Iron IV, and adds what that needs beyond
+this table (SMP, large memory, Wayland, OpenGL, sound).
 
 Each phase ends with a test in the style of the existing `make test-*`
 targets.
@@ -699,9 +733,6 @@ only liblx and the `net` service (`docs/NET.md`). `make test-net` and
   non-async-signal-safe functions before `execve` is already undefined
   behaviour on Linux, but it often works there. Before phase 4, such programs
   will fail on NodeOS.
-* **Cooperative signals do not preempt.** A program in a tight loop does not
-  see Ctrl+C until phase 5. `SIGKILL` still works, because it is a kernel
-  operation.
 * **Syscall numbers collide.** A single stray `syscall` instruction from musl
   makes an arbitrary NodeOS call. The build check in §5 is not optional.
 * **Every request is a message round trip.** A `read` costs an IPC round trip

@@ -79,8 +79,29 @@ expect "detached: ran"
 expect "mm: munmap middle=0 ends=ac mprotect=0 wrote=n"
 expect "threads done"
 
+# Signals: handlers, masks, faults as signals, interrupting a sleeping and a
+# spinning thread, sigsuspend, and kill between processes. Two exit lines:
+# a child that caught SIGTERM, and the test itself.
+type_line "run /system/commands/signals.nxf"
+if ! wait_for_exit 6 60; then
+    echo "run-lua-test: FAIL -- the signal test did not finish" >&2
+    plain_log | grep -E "lx:|run:|panic|fault|exception" | tail -20 >&2
+    exit 1
+fi
+expect "raise: hits=1 signal=10"
+expect "mask: pending=1 ran-after-unblock=1"
+expect "segv: signal=11 address=0x10"
+expect "fpe: signal=8"
+expect "nanosleep: rc=-1 errno=Interrupted system call left>50s=1"
+expect "pthread_kill: on target thread=1"
+expect "busy loop: interrupted=1"
+expect "sigsuspend: rc=-1 eintr=1 ran=1 blocked-again=1"
+expect "child handler: exited=1 code=3"
+expect "child default: signaled=1 signal=2"
+expect "signals done"
+
 type_line "run /system/commands/lua.nxf /home/examples/hello.lua"
-if ! wait_for_exit 5 120; then
+if ! wait_for_exit 7 120; then
     echo "run-lua-test: FAIL -- lua did not finish" >&2
     plain_log | grep -E "lx:|run:|panic|fault|exception" | tail -20 >&2
     exit 1
@@ -105,7 +126,7 @@ sleep 3
 type_line "x = 6*7"
 type_line "print(\"answer\", x)"
 type_line "os.exit(0)"
-if ! wait_for_exit 6 60; then
+if ! wait_for_exit 8 60; then
     echo "run-lua-test: FAIL -- the interactive lua session did not exit" >&2
     plain_log | grep -E "lx:|run:|panic|fault|exception" | tail -20 >&2
     exit 1
@@ -121,7 +142,7 @@ fi
 # as a filter) and kills a fourth, so five exit lines in all.
 if [[ -f "${ROOT}/build/lx/stdtest.nxf" ]]; then
     type_line "run /system/commands/stdtest.nxf"
-    if ! wait_for_exit 10 120; then
+    if ! wait_for_exit 12 120; then
         echo "run-lua-test: FAIL -- the Rust std test did not finish" >&2
         plain_log | grep -E "lx:|run:|panic|fault|exception" | tail -30 >&2
         exit 1
@@ -140,7 +161,24 @@ if [[ -f "${ROOT}/build/lx/stdtest.nxf" ]]; then
     expect "pipes: stdout=\"ONE\\nTWO\\n\" stderr=\"echoed 2\\n\""
     expect "null: status=0"
     expect "kill: signal=Some(9)"
+    expect "overflow: reported=true signal=Some(6)"
     expect "rust done"
+
+    # Ctrl+C at the keyboard ends a program that is computing: the console
+    # raises its interrupt, the shell sends SIGINT, the upcall finds the
+    # program mid-loop, and the default action ends it.
+    type_line "run /system/commands/stdtest.nxf spin"
+    for _ in $(seq 1 80); do plain_log | grep -q "spin: spinning" && break; sleep 0.25; done
+    sleep 0.5
+    monitor "sendkey ctrl-c"
+    for _ in $(seq 1 80); do plain_log | grep -q "command complete: run (status -2)\|stdtest.nxf.*killed by signal 2" && break; sleep 0.25; done
+    if plain_log | grep -q "stdtest.nxf\] lx: killed by signal 2"; then
+        echo "run-lua-test: OK   Ctrl+C ended a busy program with SIGINT"
+    else
+        echo "run-lua-test: FAIL -- Ctrl+C did not stop the busy program" >&2
+        plain_log | grep -E "shell:|lx:" | tail -10 >&2
+        fail=1
+    fi
 else
     echo "run-lua-test: SKIP Rust std test (no build/lx/stdtest.nxf; rustup target add x86_64-unknown-linux-musl)"
 fi

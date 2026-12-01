@@ -238,6 +238,27 @@ fn handle_event(
                 return;
             }
 
+            // Ctrl+C, with nobody reading raw keys: an interrupt for whatever
+            // runs in the foreground, not a keystroke. A line being read is
+            // abandoned (its reader sees `Cancelled`), and the console raises
+            // its interrupt signal on the client's end of the channel, for the
+            // shell to turn into SIGINT for its foreground program.
+            let ctrl_c = event.modifiers & proto::wm_mod::CTRL != 0 && matches!(event.ascii, b'c' | b'C' | 0x03);
+            if ctrl_c {
+                screen.write_text("^C\n");
+                screen.commit(wm);
+                if let Some(client) = client {
+                    if let Some(state) = input.line.take() {
+                        let mut reply = Message::new(proto::reply_kind(proto::CONSOLE_READ_LINE))
+                            .with_payload(&proto::encode_error(libnode::Error::Cancelled));
+                        reply.flags = MessageFlags::ERROR;
+                        let _ = client.reply(&state.request, reply);
+                    }
+                    let _ = client.handle().signal(proto::CONSOLE_INTERRUPT_SIGNAL, 0, true);
+                }
+                return;
+            }
+
             // Otherwise a `CONSOLE_READ_LINE` client, or a queue for the next
             // reader. Only a line read gives a keystroke anywhere to go on its
             // own: the console has no scrollback.

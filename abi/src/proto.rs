@@ -317,6 +317,10 @@ pub const CONSOLE_SET_FONT: u32 = 0x500A;
 /// can send it somewhere else. A server that does not know it replies with
 /// an error, and the writer falls back to [`CONSOLE_WRITE_TEXT`].
 pub const CONSOLE_WRITE_ERROR: u32 = 0x500B;
+/// The signal bit (the first user bit) the console raises on its client's
+/// end of the channel when Ctrl+C is pressed and nobody is reading raw keys:
+/// whoever runs the foreground program interrupts it.
+pub const CONSOLE_INTERRUPT_SIGNAL: u32 = 1 << 24;
 
 /// Reply to [`CONSOLE_GET_INFO`].
 #[repr(C)]

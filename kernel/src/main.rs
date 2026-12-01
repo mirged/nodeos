@@ -157,6 +157,8 @@ pub extern "C" fn kmain(magic: u32, info: u64) -> ! {
     // ---- Syscalls and userspace ---------------------------------------------
     // SAFETY: interrupts are disabled and the GDT has the SYSCALL layout.
     unsafe { syscall::init() };
+    // SAFETY: bring-up, interrupts disabled; installed once.
+    unsafe { arch::x86_64::exception::set_user_fault_handler(task::upcall::user_fault) };
 
     // ---- Devices -------------------------------------------------------------
     // The framebuffer and the two halves of the PS/2 controller are the only

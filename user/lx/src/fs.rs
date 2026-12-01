@@ -589,7 +589,9 @@ fn read_pipe(pipe: &Arc<SpinLock<Pipe>>, out: &mut [u8], nonblock: bool) -> i64 
         if nonblock || !crate::relay::feeds(pipe) {
             return -EAGAIN;
         }
-        crate::relay::wait(0);
+        if crate::relay::wait(0) {
+            return -EINTR;
+        }
         crate::relay::pump();
     }
 }
@@ -834,6 +836,7 @@ fn read_console(out: &mut [u8]) -> i64 {
                 &mut key,
             ) {
                 Ok(got) => got,
+                Err(EINTR) => return -EINTR,
                 Err(_) => return 0, // a console that went away is end of file
             };
             let key = match decode::<proto::ConsoleKey>(&key[..got]) {
@@ -854,6 +857,8 @@ fn read_console(out: &mut [u8]) -> i64 {
                 &mut line,
             ) {
                 Ok(got) => got,
+                // A signal, or Ctrl+C abandoning the line.
+                Err(EINTR) => return -EINTR,
                 Err(_) => return 0, // a console that went away is end of file
             };
             line.truncate(got);
@@ -1412,7 +1417,9 @@ pub unsafe fn poll(fds: *mut PollFd, count: usize, timeout_ms: i32) -> i64 {
             (Some(deadline), Some(slice)) => deadline.min(slice),
             (deadline, slice) => deadline.or(slice).unwrap_or(0),
         };
-        crate::relay::wait(until);
+        if crate::relay::wait(until) {
+            return -EINTR;
+        }
         crate::relay::pump();
     }
 }

@@ -52,6 +52,10 @@ pub struct Process {
     /// Set once teardown has begun, so a dying process stops accepting work.
     dying: AtomicBool,
     parent: Weak<Process>,
+    /// Where an interrupted thread of this process resumes (`task::upcall`);
+    /// 0 when the process has registered none, in which case an interrupt
+    /// ends it.
+    upcall_entry: AtomicU64,
 }
 
 impl Process {
@@ -70,6 +74,7 @@ impl Process {
             granted: IrqSpinLock::new(granted),
             dying: AtomicBool::new(false),
             parent: parent.map(Arc::downgrade).unwrap_or_default(),
+            upcall_entry: AtomicU64::new(0),
         });
         process.header.set_name(name);
         Some(process)
@@ -94,9 +99,26 @@ impl Process {
             granted: IrqSpinLock::new(CapSet::NONE),
             dying: AtomicBool::new(false),
             parent: Weak::new(),
+            upcall_entry: AtomicU64::new(0),
         });
         process.header.set_name("kernel");
         process
+    }
+
+    /// The upcall entry point, or 0 for none.
+    pub fn upcall_entry(&self) -> u64 {
+        self.upcall_entry.load(Ordering::Acquire)
+    }
+
+    /// Set the upcall entry point (0 removes it).
+    pub fn set_upcall_entry(&self, entry: u64) {
+        self.upcall_entry.store(entry, Ordering::Release);
+    }
+
+    /// The first thread that has not exited: where a process-directed
+    /// interrupt goes.
+    pub fn first_live_thread(&self) -> Option<Arc<Thread>> {
+        self.threads.lock().iter().find(|t| t.state() != ThreadState::Dead).cloned()
     }
 
     /// Process id.

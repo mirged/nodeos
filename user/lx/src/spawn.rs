@@ -357,19 +357,20 @@ pub unsafe fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut u8) -
         crate::relay::pump();
         let mut items: Vec<(HandleValue, Signals)> = handles.iter().map(|handle| (*handle, Signals::PROCESS_TERMINATED)).collect();
         items.extend(crate::relay::wait_items());
-        if libnode::wait::wait_any(&items, 0).is_err() {
-            return -EIO;
+        match libnode::wait::wait_any(&items, 0) {
+            Ok(_) => {}
+            Err(libnode::Error::Interrupted) => return -EINTR,
+            Err(_) => return -EIO,
         }
         crate::relay::pump();
     }
 }
 
-const ESRCH: i64 = 3;
-
-/// `kill(pid, signal)` for a child this process started. Signals are not
-/// delivered on NodeOS yet, so every signal but 0 has its default fatal
-/// effect: the kernel ends the child with `process_kill`, and `wait4` reports
-/// it as killed by that signal.
+/// `kill(pid, signal)` for a child this process started. `SIGKILL` ends it
+/// in the kernel (`process_kill`); any other signal interrupts it
+/// (`process_interrupt`), so a Linux child runs its handler or takes the
+/// default action, and a NodeOS program, which has no handlers, ends.
+/// `wait4` then reports it as killed by that signal.
 pub fn kill(pid: i32, signal: i32) -> i64 {
     let children = CHILDREN.lock();
     let Some(child) = children.iter().find(|child| child.pid == pid) else { return -ESRCH };
@@ -380,10 +381,15 @@ pub fn kill(pid: i32, signal: i32) -> i64 {
     if signal == 0 {
         return 0;
     }
+    let handle = process.handle().raw().0 as u64;
     // SAFETY: scalar arguments; the handle carries MANAGE_PROCESS, since
     // this process created the child.
     let raw = unsafe {
-        libnode::sys::syscall2(nodeos_abi::Syscall::ProcessKill, process.handle().raw().0 as u64, (-(signal as i64)) as u64)
+        if signal == crate::signal::SIGKILL {
+            libnode::sys::syscall2(nodeos_abi::Syscall::ProcessKill, handle, (-(signal as i64)) as u64)
+        } else {
+            libnode::sys::syscall2(nodeos_abi::Syscall::ProcessInterrupt, handle, 1u64 << signal)
+        }
     };
     match libnode::sys::status(raw) {
         Ok(_) => 0,

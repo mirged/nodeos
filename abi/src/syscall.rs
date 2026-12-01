@@ -2,7 +2,7 @@
 
 /// The complete NodeOS syscall set.
 ///
-/// Thirty-nine entry points. Compare against roughly 350 on Linux: the
+/// Forty-four entry points. Compare against roughly 350 on Linux: the
 /// difference is not minimalism for its own sake, it is that every operation a
 /// Unix kernel performs on behalf of a *policy* -- naming files, resolving
 /// hostnames, deciding who may signal whom -- happens in a userspace service
@@ -108,11 +108,25 @@ pub enum Syscall {
     ClockRealtime = 38,
     /// Fill a buffer with random bytes.
     Entropy = 39,
+
+    // ---- Interrupts: asynchronous upcalls into userspace -------------------
+    /// Set the calling process's upcall entry point (0 removes it).
+    UpcallRegister = 40,
+    /// Resume the context an upcall interrupted, from its [`UpcallFrame`].
+    ///
+    /// [`UpcallFrame`]: crate::types::UpcallFrame
+    UpcallReturn = 41,
+    /// Raise interrupt bits on a thread.
+    ThreadInterrupt = 42,
+    /// Raise interrupt bits on a process (one of its threads).
+    ProcessInterrupt = 43,
+    /// Set the calling thread's alternate stack for upcalls.
+    ThreadSetAltStack = 44,
 }
 
 impl Syscall {
     /// Highest implemented syscall number.
-    pub const MAX: u64 = Self::Entropy as u64;
+    pub const MAX: u64 = Self::ThreadSetAltStack as u64;
 
     /// Decode a raw syscall number.
     pub const fn from_u64(value: u64) -> Option<Self> {
@@ -160,7 +174,12 @@ impl Syscall {
             36 => Self::MemoryProtectRange,
             37 => Self::ProcessKill,
             38 => Self::ClockRealtime,
-            _ => Self::Entropy,
+            39 => Self::Entropy,
+            40 => Self::UpcallRegister,
+            41 => Self::UpcallReturn,
+            42 => Self::ThreadInterrupt,
+            43 => Self::ProcessInterrupt,
+            _ => Self::ThreadSetAltStack,
         })
     }
 
@@ -207,6 +226,11 @@ impl Syscall {
             Self::ProcessKill => "process_kill",
             Self::ClockRealtime => "clock_realtime",
             Self::Entropy => "entropy",
+            Self::UpcallRegister => "upcall_register",
+            Self::UpcallReturn => "upcall_return",
+            Self::ThreadInterrupt => "thread_interrupt",
+            Self::ProcessInterrupt => "process_interrupt",
+            Self::ThreadSetAltStack => "thread_set_altstack",
         }
     }
 }

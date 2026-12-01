@@ -5,6 +5,7 @@
 #   hello.nxf   user/lx/tests/hello.c: stdio, malloc, floats, errno
 #   spawn.nxf   user/lx/tests/spawn.c: posix_spawn, waitpid, pipes
 #   threads.nxf user/lx/tests/threads.c: pthreads, futexes, mmap/mprotect
+#   signals.nxf user/lx/tests/signals.c: handlers, masks, faults, kill
 #   lua.nxf     Lua 5.4.7, cloned from github.com/lua/lua and built unmodified
 #   stdtest.nxf user/lx/rust/stdtest: Rust's std (with scripts/lx-cargo), if
 #               the x86_64-unknown-linux-musl Rust target is installed
@@ -31,7 +32,7 @@ mkdir -p "$out" "$cache"
 check_no_raw_syscalls() {
     offenders=$(objdump -d "$1" |
         awk '/^[0-9a-f]+ <.*>:$/ { fn = $2 } /\tsyscall *$/ { print fn }' |
-        sort -u | grep -vE '^<(_R|__libnode_start>|__libnode_main>|__lx_syscall>|__lx_thread_entry>|__lx_final_exit>|__lx_unmapself>)' || true)
+        sort -u | grep -vE '^<(_R|__libnode_start>|__libnode_main>|__lx_syscall>|__lx_thread_entry>|__lx_final_exit>|__lx_unmapself>|__lx_upcall>)' || true)
     if [ -n "$offenders" ]; then
         echo "build-lx-apps: $1 issues raw syscalls outside libnode/liblx:" >&2
         echo "$offenders" >&2
@@ -54,6 +55,9 @@ pack spawn
 
 "$cc" -O2 -Wall -o "$out/threads" "$root/user/lx/tests/threads.c"
 pack threads
+
+"$cc" -O2 -Wall -o "$out/signals" "$root/user/lx/tests/signals.c"
+pack signals
 
 if [ ! -f "$lua_src/onelua.c" ]; then
     rm -rf "$lua_src"
