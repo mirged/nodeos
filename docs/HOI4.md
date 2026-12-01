@@ -1,0 +1,281 @@
+# Hearts of Iron IV on NodeOS
+
+The goal: the unmodified Linux build of Hearts of Iron IV, as Steam installs
+it, starting on NodeOS, reaching the main menu, and running a game. It is the
+most demanding Linux program anyone is likely to point at NodeOS, which is the
+point: everything it needs -- glibc, dynamic linking, C++, dozens of threads,
+OpenGL, a window system, sound, gigabytes of memory and data -- is something
+the rest of the system will want too.
+
+This plan extends the phases of [MUSL.md](MUSL.md) §7. Each milestone ends in
+a `make test-*` target, like the rest of the tree.
+
+## 1. What the game is
+
+Measured from the installed copy (`~/.local/share/Steam/steamapps/common/Hearts
+of Iron IV`, version 1.20.1):
+
+| Fact | Consequence |
+| --- | --- |
+| `hoi4`: 72 MB x86-64 PIE, interpreter `/lib64/ld-linux-x86-64.so.2` | needs **glibc** and its dynamic linker, unmodified; the musl/Alpine route of MUSL.md phase 6 does not apply |
+| `NEEDED`: `libsteam_api`, `libPDXSDK`, `libX11`, `libOpenGL`, `libGLX`, `libGLU`, `libatomic`, `libstdc++`, `libm`, `libgcc_s`, `libc` | every one must load, even the ones never used (`libX11`, `libGLX`) |
+| SDL 2.0.20 is linked in statically, with `x11` and `wayland` video backends and `pulseaudio`, `alsa` and `disk` audio | a NodeOS SDL backend cannot be dropped in; NodeOS must speak X11 or Wayland, and ALSA or Pulse, or use `disk` |
+| SDL loads at runtime: `libwayland-client/-egl/-cursor`, `libxkbcommon`, `libEGL`, `libasound`, `libpulse-simple`, the `libX*` family | the library set to ship; Wayland needs fewer of them than X11 |
+| `libPDXSDK.so` (13 MB): `libz`, `libstdc++` | Paradox accounts and telemetry; must tolerate being offline |
+| `libsteam_api.so`: talks to a running Steam client | replaced by the **Goldberg emulator**'s `libsteam_api.so`, built from source (the copy is owned; DLC unlockers in the directory are not used) |
+| `libcef.so` (113 MB, GTK/X11/NSS) | Paradox's launcher and in-game browser only; `run_hoi4` does not need it |
+| `run_hoi4`: `LD_LIBRARY_PATH=$GAME_DIR exec ./hoi4 -gdpr-compliant` | how to start it; the Paradox launcher is skipped |
+| 11 GB, 60,869 files | the data needs a disk of its own |
+| `gameDataPath`: `$LINUX_DATA_HOME/Paradox Interactive/Hearts of Iron IV` | a writable home for settings and saves |
+
+What it will do at run time -- how much memory, how many threads, which GL
+version, whether the engine calls GLX itself or only through SDL -- is not in
+the binary. Milestone 0 measures it.
+
+## 2. How it will run
+
+```text
+ hoi4, ld-linux, glibc, libstdc++, Mesa, ...      unmodified Linux ELF, in a NodeOS process
+        |  syscall (Linux numbers)
+        v
+ kernel: not from liblx's range -> upcall         K9 on top of K7's upcall machinery
+        |
+        v
+ liblx (in the same process, the process's first image)
+   files      -> fs service (game disk, /home)
+   sockets    -> net service; AF_UNIX -> in-process
+   wayland    -> wl: an in-process compositor    -> display broker (full-screen)
+   ALSA (shim libasound.so.2)                     -> audio service (AUDIO_QUEUE)
+   threads, futex, mmap, signals                  -> kernel
+```
+
+Three design choices carry the plan:
+
+**The process starts as liblx, then becomes Linux.** Nothing injects liblx
+into a binary it was not linked with. A NodeOS program, `linux` (liblx plus an
+ELF loader, linked like any lx program), maps `ld-linux-x86-64.so.2` and the
+program from the disk, builds the Linux stack and auxiliary vector, registers
+its own text as the only range that may make NodeOS syscalls, and jumps to the
+interpreter. From then on glibc's raw `syscall` instructions arrive as
+upcalls, and liblx answers them exactly as it answers musl's calls today. The
+shell runs an ELF by handing it to `linux`, the way Linux runs a script by its
+`#!` line.
+
+**Wayland, in process.** SDL has a Wayland backend, Mesa can render in
+software (llvmpipe) to Wayland shared-memory buffers, and a Wayland compositor
+that serves one full-screen client is a protocol encoder, a few objects and a
+copy to the framebuffer. NodeOS already gives a full-screen program the
+display. So the compositor is a liblx component (`wl`) that the program
+connects to through an `AF_UNIX` socket that never leaves the process, and
+`wl_shm` buffers and keymaps are `memfd`s, which are memory objects already. An
+X server is the fallback if the game turns out to need GLX directly; it is far
+more work.
+
+**ALSA by a shim.** SDL `dlopen`s `libasound.so.2` and uses about thirty
+functions of the PCM API. A small `libasound.so.2`, built against glibc, that
+implements those over the audio service's `AUDIO_QUEUE` is much less than
+emulating ALSA's kernel interface. `SDL_AUDIODRIVER=disk` keeps the game quiet
+until then.
+
+## 3. What NodeOS has and lacks
+
+| Area | Today | Needed | Size |
+| --- | --- | --- | --- |
+| Linux syscalls | ~85 through musl's `__lx_syscall`; threads, futex, signals, mmap | raw `syscall` from any code (K9); glibc's extra calls (§4) | M |
+| Loading | NXF only; static musl ELFs converted by `nxfpack` | ELF loader for an interpreter + PIE; `/proc/self/exe`; file mappings | M |
+| File mappings | `mmap` of a file copies it | shared read-only mappings straight from the fs service's pages (`FS_GET_VMO`): 72 MB game, ~100 MB LLVM, 13 MB SDK | M |
+| Threads | musl `clone(CLONE_THREAD)` | glibc's raw `clone`: start a thread from a copy of the parent's frame | S |
+| CPUs | one; per-CPU scheduler machinery exists, APs not started | SMP: start APs, TLB shootdowns, per-CPU timers | L |
+| Memory | usable RAM capped at 4 GiB (boot direct map) | > 4 GiB direct map; per-process limits for ELF programs; 8-12 GiB guests | M |
+| FPU | `fxsave` (SSE) per thread | `xsave`/`xrstor`, `XCR0` with AVX: llvmpipe and glibc's string functions are several times faster with AVX2, and `qemu64` must become `-cpu host` | S |
+| Data disk | one NodeFS disk, 256 MiB default | a second, read-only disk for the 11 GB of game data, built once with `tools/nodefs`; the fs service mounting more than one | M |
+| Window system | full-screen display broker; PS/2 keyboard and mouse | Wayland compositor (`wl_compositor`, `wl_shm`, `xdg_shell`, `wl_seat`, `wl_output`, frame callbacks) | L |
+| OpenGL | none | Mesa (llvmpipe) + glvnd from Debian, EGL on Wayland | M (mostly porting) |
+| Sound | AC97 driver, `AUDIO_QUEUE` | `libasound.so.2` shim | S |
+| Sockets | TCP/UDP through the net service | `AF_UNIX` with `SCM_RIGHTS` (Wayland passes file descriptors) | M |
+| Event APIs | `poll` | `epoll`, `eventfd`, `timerfd`, `memfd_create`, `inotify` (stub) | M |
+| Steam | none | Goldberg `libsteam_api.so`, built from source | S |
+
+## 4. The glibc system interface
+
+Beyond what liblx answers for musl, glibc and the libraries above call, at
+start-up or in normal use:
+
+* **Process start-up:** `arch_prctl`, `set_tid_address`, `set_robust_list`,
+  `rseq` (`ENOSYS` is fine), `prlimit64`, `getrandom`, `mprotect` on RELRO,
+  `readlink("/proc/self/exe")` for `$ORIGIN`, `/etc/ld.so.cache` (absent is
+  fine with `LD_LIBRARY_PATH`), `brk` (refused; malloc falls back).
+* **Threads:** `clone(CLONE_VM|CLONE_THREAD|CLONE_SETTLS|...)` (and `clone3`
+  answered `ENOSYS`), `futex` including `FUTEX_WAIT_BITSET` with absolute
+  timeouts and `FUTEX_CMP_REQUEUE` (already), `sched_getaffinity`, `/sys/
+  devices/system/cpu/online`, `/proc/self/maps` (main-thread stack bounds).
+* **Files:** `openat`, `newfstatat`, `statx` (glibc uses it first), `pread64`,
+  `getdents64`, `fadvise64`, `readlinkat`, `ftruncate`, `fsync`, `fcntl` locks
+  (succeed), `/proc/cpuinfo`, `/proc/meminfo`.
+* **Memory:** `mmap` of files (`MAP_PRIVATE` and `MAP_SHARED`), `mremap`
+  (glibc's `realloc` of large blocks), `madvise`, `memfd_create`, `mprotect`
+  RW to RX for LLVM's JIT (allowed: W^X forbids only both at once).
+* **Events:** `epoll_create1`, `epoll_ctl`, `epoll_wait` (Wayland's event
+  loop), `eventfd2`, `timerfd_*`, `pipe2`, `ppoll`.
+* **Sockets:** `socket(AF_UNIX)`, `connect`, `sendmsg`/`recvmsg` with
+  `SCM_RIGHTS`.
+* **Time:** `clock_gettime` (glibc looks for a vDSO first; without one it
+  makes the syscall, which costs two kernel entries per call under K9 -- a
+  vDSO page is a later speed-up).
+
+Milestone 0's census replaces this list with the real one.
+
+## 5. Milestones
+
+Each one is small enough to finish, and proves itself.
+
+### M0. Rehearsal on the host
+
+On the development machine, under plain Linux, without NodeOS:
+
+1. Build Goldberg's `libsteam_api.so` from source; run `hoi4` with it,
+   without the Steam client.
+2. Run it under a minimal Wayland compositor (`cage` or headless `weston`)
+   with `SDL_VIDEODRIVER=wayland`, `LIBGL_ALWAYS_SOFTWARE=1` (llvmpipe) and
+   `SDL_AUDIODRIVER=disk`. This is NodeOS's configuration, on Linux.
+3. Record: `strace -f -c` (the syscall census), every file opened, peak
+   memory, thread count, the GL version and extensions it asks for, start-up
+   time with 1, 2 and 4 CPUs (`taskset`).
+
+Proof: `docs/hoi4-census.md` with those numbers, and the main menu on
+screen. **If the game will not run under Wayland with llvmpipe here, the
+plan changes before any NodeOS work** (to an X server, or GLX through
+`libGLX` with Mesa's Xlib software path).
+
+### M1. Raw syscalls (MUSL.md phase 7, K9)
+
+* Kernel: a per-process *native range*. A `syscall` instruction whose `rip`
+  is outside it is not a NodeOS syscall: the kernel diverts the thread through
+  the K7 upcall with `kind = UPCALL_SYSCALL` and the registers in the frame.
+* liblx: answer it with `__lx_syscall(rax, rdi, rsi, rdx, r10, r8, r9)`, put
+  the result in the frame's `rax`, `upcall_return`.
+* `clone` from a frame: the new thread starts with a copy of the parent's
+  registers, `rax = 0`, the new stack and FS base, and resumes after the
+  `syscall` -- `upcall_return` on a frame on its own stack does exactly that.
+* `linux`: the loader program, for static ELFs first.
+
+Proof (`make test-linux`): an unmodified static glibc "hello" and a static Go
+"hello" (goroutines, so threads too), both built on the host.
+
+### M2. Dynamic glibc programs (MUSL.md phase 6, retargeted)
+
+* `linux` loads `PT_INTERP` and the program, `AT_PHDR`, `AT_ENTRY`,
+  `AT_BASE`, `AT_RANDOM`, `AT_EXECFN`, `AT_HWCAP`; no vDSO yet.
+* A glibc root on the disk: `/system/linux/lib64/ld-linux-x86-64.so.2` and
+  `/system/linux/lib/x86_64-linux-gnu/*` copied from Debian packages (the
+  host is Debian 13: glibc 2.41, newer than the game's Ubuntu 22.04 build,
+  which is what glibc's compatibility requires).
+* Shared read-only file mappings from the fs service.
+* Synthetic `/proc/self/{exe,maps}`, `/proc/cpuinfo`, `/proc/meminfo`,
+  `/sys/devices/system/cpu/online`, `/dev/null`, `/dev/urandom`.
+* The shell: run an ELF through `linux`.
+
+Proof (`make test-glibc`): unmodified Debian `ls`, `sha256sum`, `sort`, and a
+C++ program using `std::thread` and exceptions (libstdc++ and `libgcc_s`
+unwinding).
+
+### M3. A machine big enough
+
+* `xsave` with AVX state; `-cpu host` under KVM.
+* SMP: start the application processors; the scheduler's per-CPU queues
+  already exist.
+* More than 4 GiB of RAM; the launcher's memory limit for ELF programs.
+* `epoll`, `eventfd`, `timerfd`, `memfd_create`, `mremap`.
+
+Proof: the kernel self-tests on 4 CPUs; a test that runs 64 threads across
+them; a program that maps and touches 6 GiB.
+
+### M4. Wayland
+
+* `AF_UNIX` stream sockets with `SCM_RIGHTS`, inside one process.
+* `wl`: the in-process compositor -- `wl_display`, `wl_registry`,
+  `wl_compositor`, `wl_surface`, `wl_shm`/`wl_shm_pool`/`wl_buffer`,
+  `xdg_wm_base`/`xdg_surface`/`xdg_toplevel` (one maximised toplevel, sized
+  to the screen), `wl_seat` with `wl_pointer` and `wl_keyboard` (an xkb
+  keymap in a `memfd`), `wl_output`, `wl_callback` frames paced by the
+  display. It takes the display like `doom` does and copies the attached
+  buffer on commit.
+* `libwayland-client`, `libxkbcommon`, `libffi` from Debian.
+
+Proof (`make test-wayland`): Debian's `weston-simple-shm` and an SDL2
+program in software rendering, checked by screenshot as `test-video` checks
+its picture.
+
+### M5. OpenGL
+
+* Mesa (llvmpipe), `libglvnd` (`libOpenGL`, `libGLX`, `libEGL`), `libGLU`,
+  `libLLVM` and their dependencies, from Debian.
+* EGL on Wayland in software: `wl_shm` buffers.
+* `libX11` and the X extension libraries present (the game links them) but
+  never connected to.
+
+Proof (`make test-gl`): `eglgears_wayland` and SDL2's `testgl2`, by
+screenshot, plus a frame rate printed to the log.
+
+### M6. Sound
+
+* `libasound.so.2` shim: `snd_pcm_open`, `hw_params` and `sw_params`,
+  `writei`, `avail`, `delay`, `drain`, `close` and the rest SDL looks up,
+  over `AUDIO_QUEUE`.
+
+Proof (`make test-sdl-audio`): SDL2's `loopwave`, checked with QEMU's wav
+backend as `test-audio` does.
+
+### M7. The game starts
+
+* The data disk: `build/hoi4.img`, built by `tools/nodefs` from the Steam
+  directory (minus `libcef.so`, `browser/`, the launcher and the DLC
+  unlockers), attached read-only as a second virtio disk and mounted at
+  `/games/hoi4`.
+* Goldberg's `libsteam_api.so` in place of Steam's, with the app id.
+* `/home/.local/share/Paradox Interactive/Hearts of Iron IV` writable.
+* `run /games/hoi4/hoi4 -gdpr-compliant` with `LD_LIBRARY_PATH`,
+  `SDL_VIDEODRIVER=wayland`, `SDL_AUDIODRIVER=alsa`.
+
+Proof (`make test-hoi4`, needs the game installed on the host): the main
+menu, by screenshot, within a time limit.
+
+### M8. Playable
+
+* Starting a campaign; time passing; saving and loading.
+* Speed: a vDSO for `clock_gettime`; fewer copies in `wl` (map the client's
+  buffer into the display instead of copying); then, if llvmpipe is too slow,
+  **virtio-gpu with virgl** -- a virtio-gpu driver and enough of the DRM
+  interface for Mesa's virgl driver, so the host's GPU renders. That is its
+  own project, and the only route to a smooth map.
+
+## 6. Risks
+
+* **The engine may call GLX itself**, not only through SDL; it links
+  `libGLX`. M0 finds out. Fallback: an X server (Xvfb-like, built against
+  liblx), with Mesa's Xlib software GLX in the client.
+* **Paradox's SDK may insist on the network.** NodeOS has TCP/IP and DNS;
+  if the SDK needs TLS, curl's state (no TLS library yet, NET.md) applies.
+* **Speed.** Software OpenGL in a VM will be slow on the map. AVX, SMP and
+  KVM help; virgl (M8) is the real answer.
+* **Memory.** Several GB for the game, plus private copies of every mapped
+  library until shared file mappings land (M2).
+* **Surface area.** glibc, Mesa and SDL probe many interfaces. The answer is
+  the census: implement what is called, log the rest once (`lx:
+  unimplemented Linux syscall N`), and let the log be the to-do list, as it
+  was for Lua, curl and GCC.
+
+## 7. Order and what it buys
+
+| Milestone | Also gives NodeOS |
+| --- | --- |
+| M1 | static Linux binaries and Go programs |
+| M2 | most Debian command-line programs, unmodified |
+| M3 | multicore, big memory, faster everything |
+| M4 | a window system any Wayland program can use |
+| M5 | OpenGL |
+| M6 | sound for SDL programs |
+| M7-M8 | the game |
+
+M0 first, because it is cheap and can change the rest. Then M1 through M3 in
+order. M4 and M6 can proceed in parallel with M3.
