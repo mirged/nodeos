@@ -9,9 +9,11 @@
  * syscalls to this image's code. The binary's own `syscall` instructions
  * then reach liblx as upcalls (user/lx/src/linux.rs).
  *
- * Static executables (ET_EXEC) load at their link address; static PIEs
- * (ET_DYN without PT_INTERP) wherever mmap puts them. Dynamically linked
- * programs need their interpreter loaded too: not yet (docs/HOI4.md, M2). */
+ * Executables (ET_EXEC) load at their link address, PIEs (ET_DYN)
+ * wherever mmap puts them. A dynamically linked program's interpreter
+ * (PT_INTERP, glibc's ld.so) is loaded too, from under /system/linux, and
+ * started instead; it finds the program through AT_PHDR and AT_ENTRY and
+ * maps the libraries itself (docs/HOI4.md, M2). */
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -42,13 +44,21 @@ static int prot_of(uint32_t flags)
 	return (flags & PF_R ? PROT_READ : 0) | (flags & PF_W ? PROT_WRITE : 0) | (flags & PF_X ? PROT_EXEC : 0);
 }
 
-int main(int argc, char **argv)
+/* Where Linux paths live on NodeOS: liblx maps /lib, /usr, /etc ... under
+ * this prefix once the program runs (user/lx/src/fs.rs); the loader does
+ * the same for the interpreter it opens itself. */
+#define LINUX_ROOT "/system/linux"
+
+struct image {
+	uint64_t bias, entry, phdr;
+	int phnum;
+	char interp[256];
+};
+
+/* Map an ELF executable or shared object: at its link address (ET_EXEC),
+ * or wherever a reservation of its whole span lands (ET_DYN). */
+static void load(const char *path, struct image *img)
 {
-	if (argc < 2) {
-		fprintf(stderr, "usage: linux <program> [args...]\n");
-		return 2;
-	}
-	const char *path = argv[1];
 	int fd = open(path, O_RDONLY);
 	if (fd < 0)
 		fail("cannot open", path);
@@ -66,10 +76,13 @@ int main(int argc, char **argv)
 		fail("truncated program headers", path);
 
 	uint64_t lo = UINT64_MAX, hi = 0;
+	img->interp[0] = 0;
 	for (int i = 0; i < eh.e_phnum; i++) {
 		if (ph[i].p_type == PT_INTERP) {
-			errno = 0;
-			fail("is dynamically linked; only static programs run yet", path);
+			size_t n = ph[i].p_filesz < sizeof img->interp - 1 ? ph[i].p_filesz : sizeof img->interp - 1;
+			if (pread(fd, img->interp, n, ph[i].p_offset) != (ssize_t)n)
+				fail("cannot read the interpreter's name", path);
+			img->interp[n] = 0;
 		}
 		if (ph[i].p_type != PT_LOAD)
 			continue;
@@ -81,7 +94,6 @@ int main(int argc, char **argv)
 	if (hi <= lo)
 		fail("has nothing to load", path);
 
-	/* A static PIE goes wherever a reservation of its whole span lands. */
 	uint64_t bias = 0;
 	if (eh.e_type == ET_DYN) {
 		void *at = mmap(0, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -110,6 +122,35 @@ int main(int argc, char **argv)
 			phdr = ph[i].p_vaddr + bias + eh.e_phoff;
 	}
 	close(fd);
+	free(ph);
+	img->bias = bias;
+	img->entry = eh.e_entry + bias;
+	img->phdr = phdr;
+	img->phnum = eh.e_phnum;
+}
+
+int main(int argc, char **argv)
+{
+	if (argc < 2) {
+		fprintf(stderr, "usage: linux <program> [args...]\n");
+		return 2;
+	}
+	const char *path = argv[1];
+	struct image prog, interp = {0};
+	load(path, &prog);
+	/* A dynamically linked program starts in its interpreter (glibc's
+	 * ld.so), which maps everything else itself. */
+	uint64_t start = prog.entry;
+	if (prog.interp[0]) {
+		char where[sizeof LINUX_ROOT + sizeof prog.interp];
+		snprintf(where, sizeof where, "%s%s", prog.interp[0] == '/' ? LINUX_ROOT : "", prog.interp);
+		load(where, &interp);
+		if (interp.interp[0]) {
+			errno = 0;
+			fail("has an interpreter that needs an interpreter", where);
+		}
+		start = interp.entry;
+	}
 
 	/* The stack, top down: strings, the random bytes, then (aligned)
 	 * auxv, envp, argv and argc, as a Linux kernel lays them out. */
@@ -135,13 +176,13 @@ int main(int argc, char **argv)
 	unsigned eax = 1, ebx, ecx, edx;
 	__asm__("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
 	uint64_t aux[][2] = {
-		{AT_PHDR, phdr},
+		{AT_PHDR, prog.phdr},
 		{AT_PHENT, sizeof(Elf64_Phdr)},
-		{AT_PHNUM, eh.e_phnum},
+		{AT_PHNUM, prog.phnum},
 		{AT_PAGESZ, PAGE},
-		{AT_BASE, 0},
+		{AT_BASE, interp.bias},
 		{AT_FLAGS, 0},
-		{AT_ENTRY, eh.e_entry + bias},
+		{AT_ENTRY, prog.entry},
 		{AT_UID, getuid()},
 		{AT_EUID, geteuid()},
 		{AT_GID, getgid()},
@@ -172,5 +213,5 @@ int main(int argc, char **argv)
 		*w++ = aux[i][1];
 	}
 	fflush(0);
-	__lx_enter_linux(eh.e_entry + bias, (uint64_t)sp, path);
+	__lx_enter_linux(start, (uint64_t)sp, path);
 }

@@ -319,11 +319,14 @@ test-lua: lx-apps $(ISO) $(DISK)
 	@scripts/run-lua-test.sh
 
 # Unmodified Linux binaries, built on the host (static glibc, static PIE,
-# and Go when it is installed), run through the `linux` loader.
+# dynamic glibc, C++, Debian's ls/sort/sha256sum, and Go when it is
+# installed), run through the `linux` loader with a Linux root of the
+# host's libraries at /system/linux.
 test-linux: lx-apps $(ISO) $(DISK)
 	scripts/build-linux-tests.sh
 	$(DISKTOOL) put $(DISK) $(LX_DIR)/*.nxf /system/commands/
-	$(DISKTOOL) mkdir $(DISK) /home/linux
+	$(DISKTOOL) mkdir $(DISK) /home/linux /system/linux
+	$(DISKTOOL) put $(DISK) build/linux-root/lib64 build/linux-root/usr /system/linux/
 	$(DISKTOOL) put $(DISK) build/linux-tests/* /home/linux/
 	@scripts/run-linux-test.sh
 
@@ -456,7 +459,7 @@ help:
 	  '  make test-apps     Run the console apps from the shell' \
 	  '  make test-cc       Compile and run a C program with cc' \
 	  '  make test-lua      Run Lua 5.4 and a C program built against musl' \
-	  '  make test-linux    Run unmodified static Linux binaries (glibc, Go)' \
+	  '  make test-linux    Run unmodified Linux binaries (static and dynamic glibc, C++, Go)' \
 	  '  make lx-apps       Build the Linux programs (musl + liblx) into build/lx' \
 	  '  make curl          Build curl from upstream source into build/lx' \
 	  '  make kirc          Build kirc from upstream source into build/lx' \

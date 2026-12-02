@@ -50,7 +50,7 @@ and the whole thing runs in QEMU today.
 | Rust programs using the standard library, via `scripts/lx-cargo` | working: threads, sync, fs, process |
 | Futexes, page-granular `munmap`/`mprotect`, `process_kill`, RTC wall clock, kernel RNG | working |
 | Signals: upcalls into userspace, preemption of user code, Ctrl+C as `SIGINT` | working |
-| Unmodified static Linux binaries (`run /system/commands/linux.nxf <elf>`) | working: static glibc, static PIE |
+| Unmodified Linux binaries, typed by path at the shell (glibc root at `/system/linux`) | working: static and dynamic glibc, C++, Debian `ls`/`sort`/`sha256sum` |
 | Networking: e1000, ARP/IPv4/TCP/UDP, DHCP, socket service (`docs/NET.md`) | working |
 | Linux sockets and name resolution through liblx | working: curl 8.11, kirc 1.2 |
 | GCC 14.2 and binutils 2.43 running on NodeOS (`docs/GCC.md`) | working: C |

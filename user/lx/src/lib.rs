@@ -65,6 +65,26 @@ mod nr {
     pub const PAUSE: i64 = 34;
     pub const RT_SIGPENDING: i64 = 127;
     pub const RT_SIGSUSPEND: i64 = 130;
+    pub const MINCORE: i64 = 27;
+    pub const FLOCK: i64 = 73;
+    pub const GETRESUID: i64 = 118;
+    pub const GETRESGID: i64 = 120;
+    pub const STATFS: i64 = 137;
+    pub const FSTATFS: i64 = 138;
+    pub const GETPRIORITY: i64 = 140;
+    pub const SETPRIORITY: i64 = 141;
+    pub const SCHED_SETPARAM: i64 = 142;
+    pub const SCHED_GETPARAM: i64 = 143;
+    pub const SCHED_SETSCHEDULER: i64 = 144;
+    pub const SCHED_GETSCHEDULER: i64 = 145;
+    pub const SCHED_GET_PRIORITY_MAX: i64 = 146;
+    pub const SCHED_GET_PRIORITY_MIN: i64 = 147;
+    pub const MLOCK: i64 = 149;
+    pub const MUNLOCK: i64 = 150;
+    pub const PRCTL: i64 = 157;
+    pub const SCHED_SETAFFINITY: i64 = 203;
+    pub const SCHED_GETAFFINITY: i64 = 204;
+    pub const FADVISE64: i64 = 221;
     pub const IOCTL: i64 = 16;
     pub const PREAD64: i64 = 17;
     pub const PWRITE64: i64 = 18;
@@ -281,6 +301,31 @@ pub(crate) unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f:
             nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0,
             nr::SETUID | nr::SETGID => 0,
             nr::UNAME => uname(a as *mut u8),
+            nr::PRCTL => prctl(a as i32, b as *mut u8),
+            nr::STATFS | nr::FSTATFS => statfs(b as *mut u8),
+            nr::SCHED_GETAFFINITY => sched_getaffinity(b as usize, c as *mut u8),
+            // One policy (SCHED_OTHER) and one priority; asking for others
+            // succeeds and changes nothing, as an unprivileged Linux process
+            // asking for a nicer priority would see.
+            nr::SCHED_SETAFFINITY | nr::SCHED_SETPARAM | nr::SCHED_SETSCHEDULER | nr::SETPRIORITY => 0,
+            nr::SCHED_GETSCHEDULER | nr::SCHED_GET_PRIORITY_MAX | nr::SCHED_GET_PRIORITY_MIN | nr::GETPRIORITY => 0,
+            nr::SCHED_GETPARAM => {
+                if !b.is_null_ptr() {
+                    (b as *mut i32).write(0);
+                }
+                0
+            }
+            // Advice and locks with one process on the file: nothing to do.
+            nr::FADVISE64 | nr::FLOCK | nr::MLOCK | nr::MUNLOCK => 0,
+            nr::MINCORE => mincore(b as u64, c as *mut u8),
+            nr::GETRESUID | nr::GETRESGID => {
+                for p in [a, b, c] {
+                    if !p.is_null_ptr() {
+                        (p as *mut u32).write(0);
+                    }
+                }
+                0
+            }
             nr::SYSINFO => sysinfo(a as *mut u8),
             nr::GETRLIMIT | nr::PRLIMIT64 => -ENOSYS,
             // No accounting: every counter in `struct rusage` (144 bytes) is zero.
@@ -457,6 +502,82 @@ unsafe fn readlink(path: *const u8, out: *mut u8, len: usize) -> i64 {
     // SAFETY: the Linux contract: `out` has `len` writable bytes.
     unsafe { core::ptr::copy_nonoverlapping(target.as_ptr(), out, n) };
     n as i64
+}
+
+/// An argument register that holds a pointer, tested for null.
+trait NullPtr {
+    fn is_null_ptr(self) -> bool;
+}
+
+impl NullPtr for i64 {
+    fn is_null_ptr(self) -> bool {
+        self == 0
+    }
+}
+
+const PR_SET_NAME: i32 = 15;
+const PR_GET_NAME: i32 = 16;
+
+/// `prctl`: a thread's name (kept nowhere; programs set it for debuggers),
+/// and success for the process attributes there is nothing to change about.
+unsafe fn prctl(option: i32, arg: *mut u8) -> i64 {
+    match option {
+        PR_SET_NAME => 0,
+        PR_GET_NAME => {
+            if !arg.is_null() {
+                // SAFETY: the Linux contract: 16 bytes for the name.
+                unsafe {
+                    core::ptr::write_bytes(arg, 0, 16);
+                    core::ptr::copy_nonoverlapping(b"main".as_ptr(), arg, 4);
+                }
+            }
+            0
+        }
+        // PR_SET_PDEATHSIG, PR_SET_DUMPABLE, PR_SET_TIMERSLACK and the like.
+        1 | 4 | 29 | 38 => 0,
+        _ => -EINVAL,
+    }
+}
+
+/// `statfs`/`fstatfs`: one filesystem, sized like the disk's default.
+unsafe fn statfs(out: *mut u8) -> i64 {
+    // SAFETY: the Linux contract: `struct statfs` is 120 bytes.
+    unsafe {
+        core::ptr::write_bytes(out, 0, 120);
+        let words = out as *mut i64;
+        words.write(0x4E4F_4445); // f_type: "NODE"
+        words.add(1).write(4096); // f_bsize
+        words.add(2).write(65536); // f_blocks: 256 MiB
+        words.add(3).write(32768); // f_bfree
+        words.add(4).write(32768); // f_bavail
+        words.add(5).write(65536); // f_files
+        words.add(6).write(32768); // f_ffree
+        words.add(8).write(255); // f_namelen
+        words.add(9).write(4096); // f_frsize
+    }
+    0
+}
+
+/// `sched_getaffinity`: the CPUs this thread may run on (all of them).
+unsafe fn sched_getaffinity(size: usize, mask: *mut u8) -> i64 {
+    if size < 8 || mask.is_null() {
+        return -EINVAL;
+    }
+    // SAFETY: the Linux contract: `mask` has `size` bytes.
+    unsafe {
+        core::ptr::write_bytes(mask, 0, size);
+        mask.write(1); // one CPU until the kernel starts the others
+    }
+    8
+}
+
+/// `mincore`: every page reads as resident (they fault in on demand, which
+/// a caller deciding whether to prefetch cannot tell from resident).
+unsafe fn mincore(len: u64, vec: *mut u8) -> i64 {
+    let pages = len.div_ceil(4096) as usize;
+    // SAFETY: the Linux contract: one byte per page.
+    unsafe { core::ptr::write_bytes(vec, 1, pages) };
+    0
 }
 
 /// `kill(pid, signal)`: this process (its own pid, 0 for its group, -1 for

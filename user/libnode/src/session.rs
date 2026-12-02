@@ -16,7 +16,11 @@ fn call(channel: &Channel, request: Message, capacity: usize) -> Result<Message,
     Ok(reply)
 }
 
-/// Start an NXF from `path`, passing arguments, `NAME=value` environment
+/// The loader that runs a Linux ELF (user/lx/linux).
+pub const LINUX_LOADER: &str = "/system/commands/linux.nxf";
+
+/// Start an NXF from `path` -- or, if `path` is a Linux ELF, `linux` with
+/// `path` as its first argument -- passing arguments, `NAME=value` environment
 /// strings and the caller's session. Each child gets a private display
 /// connection so its input cannot be consumed by another application. Files,
 /// audio and raw networking retain the session policy.
@@ -45,6 +49,7 @@ pub fn launch(
         128,
     )?;
     let node = proto::decode::<proto::FsOpenReply>(&reply.payload).ok_or(Error::BadState)?;
+    let mut elf = false;
     let staged = (|| {
         if node.kind != proto::fs_kind::FILE || node.size < 4 {
             return Err(Error::InvalidArgument);
@@ -66,6 +71,11 @@ pub fn launch(
             if reply.payload.is_empty() || reply.payload.len() as u64 > node.size - offset {
                 return Err(Error::BadState);
             }
+            if offset == 0 && reply.payload.get(..4) == Some(b"\x7fELF") {
+                // A Linux program: `linux` loads it (docs/HOI4.md, M2).
+                elf = true;
+                return Err(Error::InvalidArgument);
+            }
             if offset == 0 && reply.payload.get(..4) != Some(b"NXF\0") {
                 return Err(Error::InvalidArgument);
             }
@@ -80,6 +90,12 @@ pub fn launch(
         Message::new(proto::FS_CLOSE).with_payload(close.bytes()),
         64,
     );
+    if elf {
+        let mut linux_args: Vec<&str> = Vec::with_capacity(args.len() + 1);
+        linux_args.push(path);
+        linux_args.extend_from_slice(args);
+        return launch(console, files, wm, audio, network, LINUX_LOADER, &linux_args, environment);
+    }
     let image = staged?;
     let process = Process::create(path, u32::MAX)?;
     let loaded = process.load(&image, node.size)?;

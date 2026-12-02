@@ -181,7 +181,17 @@ the `LOAD` capability class), and liblx's `TCGETS` wrote musl's 60-byte
 Proof (`make test-linux`): an unmodified static glibc "hello" and a static Go
 "hello" (goroutines, so threads too), both built on the host.
 
-### M2. Dynamic glibc programs (MUSL.md phase 6, retargeted)
+### M2. Dynamic glibc programs (MUSL.md phase 6, retargeted) -- done
+
+`make test-linux` runs a dynamically linked glibc program, a C++ program
+(libstdc++, threads, an exception unwinding through `libgcc_s`), and
+Debian's own `ls`, `sort` and `sha256sum`, unmodified, with a Linux root
+copied from the host (`scripts/build-linux-root.sh`) at `/system/linux`.
+The shell runs an ELF typed by its path (`libnode::session::launch` hands
+it to `linux`). Not done yet: shared file mappings (libraries are private
+copies, which costs memory, not correctness), `/proc/self/maps`, and the
+calls the game's census lists for later milestones (`memfd_create`,
+`epoll`, `inotify`, `socketpair`).
 
 * `linux` loads `PT_INTERP` and the program, `AT_PHDR`, `AT_ENTRY`,
   `AT_BASE`, `AT_RANDOM`, `AT_EXECFN`, `AT_HWCAP`; no vDSO yet.

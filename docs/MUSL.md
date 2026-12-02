@@ -31,7 +31,7 @@ QEMU.
 | K5: `memory_unmap_range`, `memory_protect_range` (syscalls 35, 36) | `kernel/src/mm/space.rs`, `user/lx/src/mm.rs` | done: page-granular `munmap`, `mprotect` widening up to the handle's rights |
 | K7: upcalls (`upcall_register`, `upcall_return`, `thread_interrupt`, `process_interrupt`, `thread_set_altstack`, syscalls 40-44); user code preempted by the timer | `kernel/src/task/upcall.rs`, `arch/x86_64/trap.rs` | done |
 | Signals: `sigaction`, masks, `sigsuspend`, `sigaltstack`, faults as `SIGSEGV`/`SIGFPE`/..., `kill` and `tkill`, Ctrl+C as `SIGINT` | `user/lx/src/signal.rs`, `user/console/`, `user/shell/` | done |
-| K9: raw syscalls from foreign binaries (`process_set_native_range`, `thread_get_fs_base`, syscalls 45-46; `UPCALL_SYSCALL`) and the `linux` loader | `kernel/src/syscall/mod.rs`, `user/lx/src/linux.rs`, `user/lx/linux/linux.c` | done for static binaries: unmodified static glibc programs and static PIEs run, threads included (`make test-linux`) |
+| K9: raw syscalls from foreign binaries (`process_set_native_range`, `thread_get_fs_base`, syscalls 45-46; `UPCALL_SYSCALL`) and the `linux` loader | `kernel/src/syscall/mod.rs`, `user/lx/src/linux.rs`, `user/lx/linux/linux.c` | done: unmodified static and dynamic glibc programs, C++ and Debian's `ls`/`sort`/`sha256sum` run, with a Linux root at `/system/linux` (`make test-linux`) |
 | K4, K6: copying `fork` | | not started |
 | K8: `clock_realtime` (CMOS RTC at boot), `entropy` (ChaCha20 seeded from RDSEED/RDRAND and TSC jitter) (syscalls 38, 39) | `kernel/src/time.rs`, `kernel/src/entropy.rs` | done |
 | Sockets: AF_INET TCP/UDP through the network service (`docs/NET.md`) | `user/lx/src/net.rs`, `user/net/` | done: curl 8.11 over HTTP |

@@ -89,6 +89,68 @@ pub unsafe extern "C" fn __lx_enter_linux(entry: u64, sp: u64, exe: *const u8) -
     }
 }
 
+/// Where a Linux binary's system directories live on NodeOS.
+pub const ROOT: &str = "/system/linux";
+
+/// The top-level directories of a Linux system that live under [`ROOT`]
+/// (`/lib`, `/usr`, `/etc` ...). Everything else -- `/home`, `/system`,
+/// `/proc`, `/dev`, `/tmp` -- is NodeOS's own.
+const MAPPED: &[&str] = &["bin", "etc", "lib", "lib32", "lib64", "libx32", "opt", "sbin", "srv", "usr", "var"];
+
+/// In Linux mode, `/usr/lib/x.so` is `/system/linux/usr/lib/x.so`: the
+/// program's dynamic linker and libraries find their files where Linux keeps
+/// them. `path` is absolute and normalised.
+pub fn map_path(path: alloc::string::String) -> alloc::string::String {
+    if !active() {
+        return path;
+    }
+    let first = path[1..].split('/').next().unwrap_or("");
+    if MAPPED.contains(&first) {
+        alloc::format!("{ROOT}{path}")
+    } else {
+        path
+    }
+}
+
+/// The Linux path a mapped NodeOS path stands for, for files liblx makes up
+/// itself (`/etc/passwd`, `/etc/resolv.conf`).
+pub fn unmap_path(path: &str) -> &str {
+    match path.strip_prefix(ROOT) {
+        Some(rest) if active() && rest.starts_with('/') => rest,
+        _ => path,
+    }
+}
+
+/// Files a Linux program reads about the machine and its user, made up
+/// here: there is no procfs or sysfs, and no user database.
+pub fn synthetic_file(path: &str) -> Option<alloc::string::String> {
+    use alloc::string::String;
+    // One CPU until the kernel starts the others (docs/HOI4.md, M3).
+    let cpus = 1;
+    Some(match path {
+        "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" | "/sys/devices/system/cpu/present" => {
+            if cpus == 1 { String::from("0\n") } else { alloc::format!("0-{}\n", cpus - 1) }
+        }
+        "/proc/cpuinfo" => {
+            let mut out = String::new();
+            for cpu in 0..cpus {
+                out.push_str(&alloc::format!(
+                    "processor\t: {cpu}\nvendor_id\t: NodeOS\nmodel name\t: x86-64\ncpu MHz\t\t: 2000.000\nflags\t\t: fpu sse sse2\n\n"
+                ));
+            }
+            out
+        }
+        "/proc/meminfo" => String::from("MemTotal:       524288 kB\nMemFree:        262144 kB\nMemAvailable:   262144 kB\n"),
+        "/proc/self/status" => alloc::format!("Name:\t{}\nState:\tR (running)\nPid:\t2\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t{}\n",
+            exe().rsplit('/').next().unwrap_or("linux"), crate::thread::live()),
+        // uid 0 is the only user; its home is /home, where NodeOS keeps
+        // the user's files.
+        "/etc/passwd" => String::from("root:x:0:0:NodeOS user:/home:/bin/sh\n"),
+        "/etc/group" => String::from("root:x:0:\n"),
+        _ => return None,
+    })
+}
+
 /// Answer a Linux program's `syscall` (the upcall's frame).
 pub fn syscall(frame: &mut UpcallFrame) {
     let n = frame.rax as i64;

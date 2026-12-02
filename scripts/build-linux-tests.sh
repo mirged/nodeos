@@ -4,7 +4,12 @@
 #
 #   build/linux-tests/hello-static       glibc, static
 #   build/linux-tests/hello-static-pie   glibc, static PIE
+#   build/linux-tests/hello-dynamic      glibc, dynamically linked
+#   build/linux-tests/cpp                C++: libstdc++, threads, exceptions
 #   build/linux-tests/hello-go           Go, if `go` is installed
+#
+# and the Linux root their libraries come from (scripts/build-linux-root.sh),
+# with Debian's own ls, sort and sha256sum.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,6 +19,10 @@ mkdir -p "$out"
 
 gcc -O2 -static -o "$out/hello-static" "$src/hello.c" -lpthread
 gcc -O2 -static-pie -o "$out/hello-static-pie" "$src/hello.c" -lpthread
+gcc -O2 -o "$out/hello-dynamic" "$src/hello.c" -lpthread
+g++ -O2 -o "$out/cpp" "$src/cpp.cc" -pthread
+"$root/scripts/build-linux-root.sh" "$out/hello-dynamic" "$out/cpp" /usr/bin/ls /usr/bin/sort /usr/bin/sha256sum
+printf 'tanks\nplanes\nships\ninfantry\n' > "$out/words.txt"
 
 if command -v go >/dev/null 2>&1; then
     (cd "$src" && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFLAGS=-mod=mod GO111MODULE=off \

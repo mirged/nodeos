@@ -457,7 +457,7 @@ fn resolve(dirfd: i32, path: &str) -> Result<String, i64> {
     if out.is_empty() {
         out.push('/');
     }
-    Ok(out)
+    Ok(crate::linux::map_path(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -490,7 +490,8 @@ fn open_path(dirfd: i32, path: &str, flags: i32) -> Result<i64, i64> {
     if path == "/dev/null" {
         return Ok(install_at_least(Arc::new(SpinLock::new(Object::Null)), 0));
     }
-    if let Some(content) = crate::net::synthetic_file(&path) {
+    let linux_path = crate::linux::unmap_path(&path);
+    if let Some(content) = crate::net::synthetic_file(linux_path).or_else(|| crate::linux::synthetic_file(linux_path)) {
         if flags & O_ACCMODE != O_RDONLY {
             return Err(EACCES);
         }
