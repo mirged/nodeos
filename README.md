@@ -37,7 +37,7 @@ and the whole thing runs in QEMU today.
 | Processes, threads, per-thread kernel stacks with guard pages | working |
 | Modular scheduler: real-time / interactive / normal / background | working |
 | Typed IPC channels, capability transfer, backpressure, call/reply | working |
-| 46-syscall ABI over `SYSCALL`/`iretq`, validated user pointers | working |
+| 47-syscall ABI over `SYSCALL`/`iretq`, validated user pointers | working |
 | NXF executable format, loader, and host packer | working |
 | Userspace runtime (`libnode`) and `init` running in ring 3 | working |
 | Per-process resource namespaces (kernel object + launcher policy) | partial |
@@ -50,6 +50,7 @@ and the whole thing runs in QEMU today.
 | Rust programs using the standard library, via `scripts/lx-cargo` | working: threads, sync, fs, process |
 | Futexes, page-granular `munmap`/`mprotect`, `process_kill`, RTC wall clock, kernel RNG | working |
 | Signals: upcalls into userspace, preemption of user code, Ctrl+C as `SIGINT` | working |
+| SMP: application processors started from the ACPI MADT (QEMU boots 4) | working |
 | Unmodified Linux binaries, typed by path at the shell (glibc root at `/system/linux`) | working: static and dynamic glibc, C++, Debian `ls`/`sort`/`sha256sum` |
 | Networking: e1000, ARP/IPv4/TCP/UDP, DHCP, socket service (`docs/NET.md`) | working |
 | Linux sockets and name resolution through liblx | working: curl 8.11, kirc 1.2 |

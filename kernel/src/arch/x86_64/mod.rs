@@ -17,6 +17,7 @@ pub mod port;
 pub mod ps2;
 pub mod qemu;
 pub mod segmentation;
+pub mod smp;
 pub mod trap;
 
 pub use boot::{KERNEL_VMA, PHYSMAP_BASE};

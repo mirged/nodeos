@@ -244,6 +244,11 @@ impl Process {
                 crate::sched::kill(thread);
             }
         }
+        // A killed thread may still be running on another CPU, in this
+        // process's memory; it must be off before that memory is released.
+        for thread in &threads {
+            crate::sched::wait_off_cpu(thread);
+        }
 
         // Dropping the handle table is what actually releases the process's
         // authority: closing a channel endpoint signals its peer, dropping a

@@ -2,7 +2,7 @@
 
 /// The complete NodeOS syscall set.
 ///
-/// Forty-six entry points. Compare against roughly 350 on Linux: the
+/// Forty-seven entry points. Compare against roughly 350 on Linux: the
 /// difference is not minimalism for its own sake, it is that every operation a
 /// Unix kernel performs on behalf of a *policy* -- naming files, resolving
 /// hostnames, deciding who may signal whom -- happens in a userspace service
@@ -131,11 +131,13 @@ pub enum Syscall {
     ProcessSetNativeRange = 45,
     /// Read the calling thread's `FS` base.
     ThreadGetFsBase = 46,
+    /// How many CPUs run the scheduler.
+    CpuCount = 47,
 }
 
 impl Syscall {
     /// Highest implemented syscall number.
-    pub const MAX: u64 = Self::ThreadGetFsBase as u64;
+    pub const MAX: u64 = Self::CpuCount as u64;
 
     /// Decode a raw syscall number.
     pub const fn from_u64(value: u64) -> Option<Self> {
@@ -190,7 +192,8 @@ impl Syscall {
             43 => Self::ProcessInterrupt,
             44 => Self::ThreadSetAltStack,
             45 => Self::ProcessSetNativeRange,
-            _ => Self::ThreadGetFsBase,
+            46 => Self::ThreadGetFsBase,
+            _ => Self::CpuCount,
         })
     }
 
@@ -244,6 +247,7 @@ impl Syscall {
             Self::ThreadSetAltStack => "thread_set_altstack",
             Self::ProcessSetNativeRange => "process_set_native_range",
             Self::ThreadGetFsBase => "thread_get_fs_base",
+            Self::CpuCount => "cpu_count",
         }
     }
 }

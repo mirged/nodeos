@@ -160,6 +160,12 @@ pub extern "C" fn kmain(magic: u32, info: u64) -> ! {
     // SAFETY: bring-up, interrupts disabled; installed once.
     unsafe { arch::x86_64::exception::set_user_fault_handler(task::upcall::user_fault) };
 
+    // ---- The other CPUs ------------------------------------------------------
+    // After the scheduler and the syscall MSRs, which each AP sets up for
+    // itself the same way, and before anything is launched onto them.
+    // SAFETY: once, on the boot CPU.
+    unsafe { arch::x86_64::smp::start_secondary_cpus(boot_info.rsdp()) };
+
     // ---- Devices -------------------------------------------------------------
     // The framebuffer and the two halves of the PS/2 controller are the only
     // devices this kernel knows about; all three are claimed once here and

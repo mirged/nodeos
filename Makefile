@@ -26,7 +26,7 @@ PROFILE      ?= release
 QEMU         ?= qemu-system-x86_64
 QEMU_MEM     ?= 512M
 QEMU_CPU     ?= qemu64,+pdpe1gb
-QEMU_SMP     ?= 1
+QEMU_SMP     ?= 4
 # Hardware virtualization where the host offers it; QEMU falls back to TCG
 # (full emulation) when /dev/kvm is missing or not accessible.
 QEMU_ACCEL   ?= -accel kvm -accel tcg

@@ -326,6 +326,7 @@ impl AddressSpace {
         let region = regions.remove(&base).ok_or(SpaceError::NotMapped)?;
         drop(regions);
         self.tear_down_region(&region);
+        crate::arch::x86_64::smp::shootdown();
         Ok(())
     }
 
@@ -390,6 +391,7 @@ impl AddressSpace {
             // SAFETY: this space owns the mapping; absent pages are skipped.
             let _ = unsafe { mapper.protect(virt, page_flags) };
         }
+        crate::arch::x86_64::smp::shootdown();
         Ok(())
     }
 
@@ -408,6 +410,7 @@ impl AddressSpace {
         for region in &removed {
             self.tear_down_region(region);
         }
+        crate::arch::x86_64::smp::shootdown();
         Ok(())
     }
 
@@ -476,6 +479,7 @@ impl AddressSpace {
                 }
             }
         }
+        crate::arch::x86_64::smp::shootdown();
         Ok(())
     }
 

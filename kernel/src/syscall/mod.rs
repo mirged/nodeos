@@ -211,6 +211,7 @@ fn dispatch(syscall: Syscall, args: &Args, frame: &mut TrapFrame) -> Result<i64,
             }
             Ok(0)
         }
+        Syscall::CpuCount => Ok(sched::online_cpus() as i64),
         Syscall::ThreadGetFsBase => Ok(sched::current_thread().ok_or(Error::BadState)?.fs_base() as i64),
         Syscall::ThreadSetAltStack => {
             let (base, size) = (args.a0, args.a1);

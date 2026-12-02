@@ -89,6 +89,13 @@ pub unsafe extern "C" fn __lx_enter_linux(entry: u64, sp: u64, exe: *const u8) -
     }
 }
 
+/// How many CPUs the kernel runs.
+pub fn cpu_count() -> usize {
+    // SAFETY: takes no arguments.
+    let raw = unsafe { libnode::sys::syscall0(Syscall::CpuCount) };
+    (raw.max(1) as usize).min(64)
+}
+
 /// Where a Linux binary's system directories live on NodeOS.
 pub const ROOT: &str = "/system/linux";
 
@@ -125,8 +132,7 @@ pub fn unmap_path(path: &str) -> &str {
 /// here: there is no procfs or sysfs, and no user database.
 pub fn synthetic_file(path: &str) -> Option<alloc::string::String> {
     use alloc::string::String;
-    // One CPU until the kernel starts the others (docs/HOI4.md, M3).
-    let cpus = 1;
+    let cpus = cpu_count();
     Some(match path {
         "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" | "/sys/devices/system/cpu/present" => {
             if cpus == 1 { String::from("0\n") } else { alloc::format!("0-{}\n", cpus - 1) }

@@ -190,6 +190,12 @@ pub struct Thread {
     /// An alternate stack for upcalls, `(base, size)`, or size 0 for none.
     altstack_base: AtomicU64,
     altstack_size: AtomicU64,
+    /// Whether a CPU is executing on this thread's kernel stack: from the
+    /// moment the scheduler picks it until the next thread on that CPU has
+    /// finished switching away from it. A thread that is woken (on any CPU)
+    /// must not be switched to again before this clears, or two CPUs would
+    /// share one stack. See `sched::wake` and `sched::finish_switch`.
+    on_cpu: AtomicBool,
 }
 
 // SAFETY: `saved_rsp` is only touched by the scheduler, with interrupts
@@ -206,6 +212,16 @@ impl Thread {
     /// loading it into the MSR if this thread is the one running.
     pub fn set_fs_base(&self, value: u64) {
         self.fs_base.store(value, Ordering::Relaxed);
+    }
+
+    /// Whether a CPU is still executing on this thread's stack.
+    pub fn on_cpu(&self) -> bool {
+        self.on_cpu.load(Ordering::Acquire)
+    }
+
+    /// Record that a CPU is (or is no longer) executing on this thread.
+    pub fn set_on_cpu(&self, value: bool) {
+        self.on_cpu.store(value, Ordering::Release);
     }
 
     /// Raise interrupt bits for delivery on the next return to user mode.
@@ -295,6 +311,7 @@ impl Thread {
             upcall_pending: AtomicU64::new(0),
             altstack_base: AtomicU64::new(0),
             altstack_size: AtomicU64::new(0),
+            on_cpu: AtomicBool::new(false),
         });
         thread.header.set_name(name);
         process.add_thread(&thread);
@@ -326,6 +343,8 @@ impl Thread {
             upcall_pending: AtomicU64::new(0),
             altstack_base: AtomicU64::new(0),
             altstack_size: AtomicU64::new(0),
+            // An adopted context is the one executing.
+            on_cpu: AtomicBool::new(true),
         });
         thread.header.set_name(name);
         process.add_thread(&thread);
@@ -474,7 +493,9 @@ impl KernelObject for Thread {
 /// caller. It must never return.
 extern "C" fn thread_trampoline() -> ! {
     // The scheduler switched to us with interrupts disabled; from here on this
-    // thread is an ordinary interruptible context.
+    // thread is an ordinary interruptible context. The thread we switched
+    // away from is off its stack now.
+    crate::sched::finish_switch();
     let thread = crate::sched::current_thread().expect("trampoline without a current thread");
     thread.set_state(ThreadState::Running);
 

@@ -208,7 +208,17 @@ Proof (`make test-glibc`): unmodified Debian `ls`, `sha256sum`, `sort`, and a
 C++ program using `std::thread` and exceptions (libstdc++ and `libgcc_s`
 unwinding).
 
-### M3. A machine big enough
+### M3. A machine big enough -- SMP done
+
+The kernel starts every processor the ACPI MADT lists (`arch/x86_64/
+smp.rs`: a 16-bit trampoline at `0x8000`, per-CPU descriptor tables,
+`SYSCALL` MSRs, local APIC timer and idle thread), and QEMU boots four; the
+whole test suite runs on four CPUs. A woken thread is not queued while
+another CPU is still switching away from it (`Thread::on_cpu`), a killed
+thread is off every CPU before its memory is released, TLB shootdowns
+wait for every CPU to flush, and liblx reports the real CPU count
+(`cpu_count`, syscall 47). Still to do here: more than 4 GiB, `xsave` with
+AVX, and work stealing between run queues.
 
 * `xsave` with AVX state; `-cpu host` under KVM.
 * SMP: start the application processors; the scheduler's per-CPU queues

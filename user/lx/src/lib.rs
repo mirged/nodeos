@@ -563,10 +563,13 @@ unsafe fn sched_getaffinity(size: usize, mask: *mut u8) -> i64 {
     if size < 8 || mask.is_null() {
         return -EINVAL;
     }
+    let cpus = linux::cpu_count().min(size * 8);
     // SAFETY: the Linux contract: `mask` has `size` bytes.
     unsafe {
         core::ptr::write_bytes(mask, 0, size);
-        mask.write(1); // one CPU until the kernel starts the others
+        for cpu in 0..cpus {
+            *mask.add(cpu / 8) |= 1 << (cpu % 8);
+        }
     }
     8
 }

@@ -24,7 +24,7 @@ echo "run-tests: booting ${ISO} (timeout ${TIMEOUT}s)"
 # infer one: it exits QEMU with (value << 1) | 1, so 0x10 becomes 33.
 QEMU_STATUS=0
 timeout "${TIMEOUT}" qemu-system-x86_64 \
-    -machine q35 -cpu qemu64 -m 512M \
+    -machine q35 -cpu qemu64 -smp "${SMP:-4}" -m 512M \
     -cdrom "${ISO}" \
     -serial "file:${LOG}" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \

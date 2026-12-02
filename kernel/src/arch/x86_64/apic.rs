@@ -112,6 +112,63 @@ pub unsafe fn init(tick_hz: u32) {
     unsafe { start_timer(tick_hz) };
 }
 
+/// Bring up the calling application processor's local APIC: the same
+/// configuration as [`init`], with the boot CPU's timer calibration (all the
+/// local APIC timers run from the same bus clock).
+///
+/// # Safety
+/// On an AP, with interrupts disabled, after its IDT is loaded and after
+/// [`init`] has run on the boot CPU.
+pub unsafe fn init_secondary(tick_hz: u32) {
+    // SAFETY: CPUID reported an APIC on the boot CPU, and APs match it.
+    unsafe {
+        let apic_base_msr = cpu::rdmsr(cpu::MSR_APIC_BASE);
+        cpu::wrmsr(cpu::MSR_APIC_BASE, apic_base_msr | (1 << 11));
+        write(REG_TPR, 0);
+        write(REG_SPURIOUS, SPURIOUS_ENABLE | VECTOR_SPURIOUS as u32);
+        // Legacy PIC interrupts reach the boot CPU only.
+        write(REG_LVT_LINT0, LVT_MASKED);
+        write(REG_LVT_LINT1, LVT_MASKED);
+        write(REG_LVT_ERROR, LVT_MASKED);
+        write(REG_LVT_TIMER, LVT_MASKED);
+        start_timer(tick_hz);
+    }
+}
+
+/// Wait for the last IPI to leave this APIC (ICR delivery status).
+unsafe fn wait_icr_idle() {
+    // SAFETY: the caller's contract: the APIC is enabled.
+    while unsafe { read(REG_ICR_LOW) } & (1 << 12) != 0 {
+        cpu::pause();
+    }
+}
+
+/// Start an application processor with the INIT, SIPI, SIPI sequence: it
+/// begins executing in real mode at physical address `page << 12`.
+///
+/// # Safety
+/// `page` must hold start-up code, below 1 MiB, and `apic_id` must be a
+/// processor that has not been started.
+pub unsafe fn start_processor(apic_id: u32, page: u8) {
+    const INIT: u32 = 0b101 << 8;
+    const STARTUP: u32 = 0b110 << 8;
+    const ASSERT: u32 = 1 << 14;
+    // SAFETY: the caller's contract; ICR_HIGH is written before ICR_LOW,
+    // which sends.
+    unsafe {
+        write(REG_ICR_HIGH, apic_id << 24);
+        write(REG_ICR_LOW, INIT | ASSERT);
+        wait_icr_idle();
+        crate::time::spin_ns(10_000_000);
+        for _ in 0..2 {
+            write(REG_ICR_HIGH, apic_id << 24);
+            write(REG_ICR_LOW, STARTUP | ASSERT | page as u32);
+            wait_icr_idle();
+            crate::time::spin_ns(200_000);
+        }
+    }
+}
+
 /// The local APIC ID of the calling CPU.
 pub fn id() -> u32 {
     if !is_enabled() {
