@@ -99,7 +99,9 @@ static NEXT_TID: AtomicU64 = AtomicU64::new(1);
 /// return to it. Kernel-mode entries are exempt because the kernel runs with
 /// interrupts disabled (see `docs/ARCHITECTURE.md`), so no kernel SSE
 /// operation can be interrupted part-way.
-pub const FPU_AREA_SIZE: u64 = 512;
+/// Room for the `xsave` image of x87, SSE and AVX state (832 bytes), or
+/// the 512-byte `fxsave` image on a CPU without XSAVE.
+pub const FPU_AREA_SIZE: u64 = 1024;
 
 /// Base of the FPU save area at the top of a kernel stack -- which is also the
 /// highest address the stack itself may use, since the area sits above it.
@@ -108,7 +110,8 @@ pub const FPU_AREA_SIZE: u64 = 512;
 /// read to get a kernel stack, so preserving the state costs no new per-CPU
 /// bookkeeping.
 pub fn fpu_area(raw_stack_top: u64) -> u64 {
-    (raw_stack_top - FPU_AREA_SIZE) & !0xF
+    // 64-byte aligned, as `xsave` requires.
+    (raw_stack_top - FPU_AREA_SIZE) & !0x3F
 }
 
 /// Write a valid, empty `FXSAVE` image, so that a restore is well defined even

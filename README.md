@@ -51,6 +51,7 @@ and the whole thing runs in QEMU today.
 | Futexes, page-granular `munmap`/`mprotect`, `process_kill`, RTC wall clock, kernel RNG | working |
 | Signals: upcalls into userspace, preemption of user code, Ctrl+C as `SIGINT` | working |
 | SMP: application processors started from the ACPI MADT (QEMU boots 4) | working |
+| RAM above 4 GiB; AVX state saved with `xsave` | working |
 | Unmodified Linux binaries, typed by path at the shell (glibc root at `/system/linux`) | working: static and dynamic glibc, C++, Debian `ls`/`sort`/`sha256sum` |
 | Networking: e1000, ARP/IPv4/TCP/UDP, DHCP, socket service (`docs/NET.md`) | working |
 | Linux sockets and name resolution through liblx | working: curl 8.11, kirc 1.2 |

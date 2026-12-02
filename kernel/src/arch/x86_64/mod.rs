@@ -45,6 +45,7 @@ pub unsafe fn init_boot_cpu() {
     unsafe {
         segmentation::init(0);
         percpu::init(0, 0);
+        cpu::enable_xsave();
         trap::init_idt();
         interrupt::init();
     }

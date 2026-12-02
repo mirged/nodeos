@@ -165,6 +165,10 @@ pub extern "C" fn kmain(magic: u32, info: u64) -> ! {
     // itself the same way, and before anything is launched onto them.
     // SAFETY: once, on the boot CPU.
     unsafe { arch::x86_64::smp::start_secondary_cpus(boot_info.rsdp()) };
+    // RAM above 4 GiB, now that the direct map covers it and the APs'
+    // trampoline page table (which must be below 4 GiB) exists.
+    // SAFETY: once, after both.
+    unsafe { mm::phys::add_high_memory(&boot_info) };
 
     // ---- Devices -------------------------------------------------------------
     // The framebuffer and the two halves of the PS/2 controller are the only

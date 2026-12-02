@@ -11,6 +11,8 @@ NAME=run-linux-test
 LOG="${ROOT}/build/linux-test.log"
 PORT="${PORT:-45491}"
 EXPECT_PREFIX="lx: | "
+# Enough for bigmem to need memory above 4 GiB.
+MEMORY="${MEMORY:-8G}"
 source "${ROOT}/scripts/lib/guest.sh"
 
 require_files "${ISO}" "${DISK}"
@@ -81,9 +83,19 @@ else
 fi
 exits=8
 
+# More memory than fits below 4 GiB, from four threads on four CPUs.
+type_line "/home/linux/bigmem"
+wait_for_exit 9 600 || { echo "run-linux-test: FAIL -- bigmem did not finish" >&2; exit 1; }
+expect "bigmem: 5120 MiB touched by 4 threads, 0 bad pages"
+# AVX registers survive preemption (xsave, not fxsave).
+type_line "/home/linux/avx"
+wait_for_exit 10 300 || { echo "run-linux-test: FAIL -- avx did not finish" >&2; exit 1; }
+expect "avx: 8 threads, YMM state intact"
+exits=10
+
 if [[ -f "${ROOT}/build/linux-tests/hello-go" ]]; then
     type_line "run /system/commands/linux.nxf /home/linux/hello-go"
-    if ! wait_for_exit 9 120; then
+    if ! wait_for_exit 11 120; then
         echo "run-linux-test: FAIL -- hello-go did not finish" >&2
         plain_log | grep -E "lx:|run:|panic|fault|foreign" | tail -20 >&2
         exit 1
@@ -92,7 +104,7 @@ if [[ -f "${ROOT}/build/linux-tests/hello-go" ]]; then
     expect "go: slept >=20ms: true"
     expect "go: file: written by go"
     expect "go: done"
-    exits=9
+    exits=11
 else
     echo "run-linux-test: SKIP Go (no Go toolchain on the host)"
 fi

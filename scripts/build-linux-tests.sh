@@ -6,6 +6,8 @@
 #   build/linux-tests/hello-static-pie   glibc, static PIE
 #   build/linux-tests/hello-dynamic      glibc, dynamically linked
 #   build/linux-tests/cpp                C++: libstdc++, threads, exceptions
+#   build/linux-tests/bigmem             5 GiB touched from 4 threads
+#   build/linux-tests/avx                YMM state across context switches
 #   build/linux-tests/hello-go           Go, if `go` is installed
 #
 # and the Linux root their libraries come from (scripts/build-linux-root.sh),
@@ -21,7 +23,9 @@ gcc -O2 -static -o "$out/hello-static" "$src/hello.c" -lpthread
 gcc -O2 -static-pie -o "$out/hello-static-pie" "$src/hello.c" -lpthread
 gcc -O2 -o "$out/hello-dynamic" "$src/hello.c" -lpthread
 g++ -O2 -o "$out/cpp" "$src/cpp.cc" -pthread
-"$root/scripts/build-linux-root.sh" "$out/hello-dynamic" "$out/cpp" /usr/bin/ls /usr/bin/sort /usr/bin/sha256sum
+gcc -O2 -o "$out/bigmem" "$src/bigmem.c" -lpthread
+gcc -O2 -o "$out/avx" "$src/avx.c" -lpthread
+"$root/scripts/build-linux-root.sh" "$out/hello-dynamic" "$out/cpp" "$out/bigmem" /usr/bin/ls /usr/bin/sort /usr/bin/sha256sum
 printf 'tanks\nplanes\nships\ninfantry\n' > "$out/words.txt"
 
 if command -v go >/dev/null 2>&1; then

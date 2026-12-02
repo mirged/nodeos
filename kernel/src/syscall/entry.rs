@@ -35,12 +35,12 @@ syscall_entry:
     mov     gs:[8], rsp             /* park the user stack pointer         */
     mov     rsp, gs:[16]            /* adopt this thread's kernel stack    */
 
-    /* Park userspace's x87/SSE state before any kernel code can clobber it.
-       `rsp` is now the stack top, and this thread's 512-byte FXSAVE area is
-       the region starting there -- the stack grows *down* from this address,
-       so the save area and the frame built below never overlap. See
+    /* `rsp` is now the stack top, and this thread's FPU save area is the
+       region starting there -- the stack grows *down* from this address,
+       so the save area and the frame built below never overlap. The
+       state is saved once the frame is built (xsave needs rax and rdx), and
+       nothing before that touches an FPU or vector register. See
        `task::thread::fpu_area`.                                            */
-    fxsave64 [rsp]
 
     /* Build a TrapFrame identical in shape to the interrupt path's.        */
     push    0x23                    /* ss  = USER_SS                        */
@@ -67,6 +67,17 @@ syscall_entry:
     push    r14
     push    r15
 
+    /* ...and its x87/SSE/AVX state, now that rax, rcx and rdx (which xsave
+       needs) are saved in the frame. */
+    mov     rcx, gs:[16]
+    cmp     byte ptr [rip + fpu_use_xsave], 0
+    je      3f
+    mov     eax, -1
+    mov     edx, -1
+    xsave64 [rcx]
+    jmp     4f
+3:  fxsave64 [rcx]
+4:
     cld                             /* the SysV ABI requires DF clear       */
     mov     rdi, rsp
     xor     rbp, rbp                /* terminate any stack walk here        */
@@ -79,8 +90,15 @@ syscall_entry:
     /* Give userspace its x87/SSE state back. `rax` is scratch: it holds the
        resumed frame, which `rsp` now points at, and the `pop rax` below
        replaces it with the syscall's return value.                         */
-    mov     rax, gs:[16]
-    fxrstor64 [rax]
+    mov     rcx, gs:[16]
+    cmp     byte ptr [rip + fpu_use_xsave], 0
+    je      5f
+    mov     eax, -1
+    mov     edx, -1
+    xrstor64 [rcx]
+    jmp     6f
+5:  fxrstor64 [rcx]
+6:
 
     pop     r15
     pop     r14

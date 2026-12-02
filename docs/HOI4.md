@@ -208,7 +208,7 @@ Proof (`make test-glibc`): unmodified Debian `ls`, `sha256sum`, `sort`, and a
 C++ program using `std::thread` and exceptions (libstdc++ and `libgcc_s`
 unwinding).
 
-### M3. A machine big enough -- SMP done
+### M3. A machine big enough -- done
 
 The kernel starts every processor the ACPI MADT lists (`arch/x86_64/
 smp.rs`: a 16-bit trampoline at `0x8000`, per-CPU descriptor tables,
@@ -217,8 +217,14 @@ whole test suite runs on four CPUs. A woken thread is not queued while
 another CPU is still switching away from it (`Thread::on_cpu`), a killed
 thread is off every CPU before its memory is released, TLB shootdowns
 wait for every CPU to flush, and liblx reports the real CPU count
-(`cpu_count`, syscall 47). Still to do here: more than 4 GiB, `xsave` with
-AVX, and work stealing between run queues.
+(`cpu_count`, syscall 47). RAM above 4 GiB joins the frame allocator once
+the direct map covers it (DMA buffers stay below 4 GiB), and `make
+test-linux` touches 5 GiB from four threads in an 8 GiB guest. User FPU
+state is saved with `xsave`, AVX included (832 bytes), on CPUs that have
+it; QEMU now runs `-cpu max`, and eight threads sharing four CPUs keep their
+YMM registers intact. Left for later: work stealing between run queues,
+and `epoll`, `eventfd`, `timerfd`, `memfd_create` and `mremap`, which move
+to M4, where Wayland needs them.
 
 * `xsave` with AVX state; `-cpu host` under KVM.
 * SMP: start the application processors; the scheduler's per-CPU queues

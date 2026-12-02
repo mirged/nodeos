@@ -27,7 +27,7 @@ boot_guest() {
     rm -f "${LOG}"
     # shellcheck disable=SC2086 # ACCEL is a list of options
     qemu-system-x86_64 ${ACCEL} \
-        -machine q35 -cpu qemu64 -smp "${SMP:-4}" -m "${MEMORY}" -boot d -no-reboot \
+        -machine q35 -cpu "${CPU:-max}" -smp "${SMP:-4}" -m "${MEMORY}" -boot d -no-reboot \
         -cdrom "${ISO}" -serial "file:${LOG}" -display none \
         -audiodev "${AUDIODEV}" -device AC97,audiodev=snd0 \
         -netdev user,id=net0 -device e1000,netdev=net0 \

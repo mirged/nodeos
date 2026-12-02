@@ -143,7 +143,9 @@ impl Vmo {
         let mut slots = Vec::new();
         slots.try_reserve_exact(block).map_err(|_| VmoError::OutOfMemory)?;
 
-        let base = phys::alloc_order(order).ok_or(VmoError::OutOfMemory)?;
+        // Below 4 GiB: some devices (AC97's buffer descriptors) take 32-bit
+        // addresses.
+        let base = phys::alloc_order_low(order).ok_or(VmoError::OutOfMemory)?;
         for i in 0..block {
             slots.push(Some(base + i as Pfn));
         }

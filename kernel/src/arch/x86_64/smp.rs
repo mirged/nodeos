@@ -334,6 +334,7 @@ extern "C" fn ap_main(index: u64) -> ! {
         percpu::init(index as u32, APIC_IDS[index].load(Ordering::Acquire));
         trap::load_idt();
         segmentation::init_syscall(crate::syscall::entry::entry_address());
+        cpu::enable_xsave_secondary();
         apic::init_secondary(super::interrupt::TICK_HZ);
         crate::sched::init_secondary_cpu();
     }

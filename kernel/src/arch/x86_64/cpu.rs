@@ -200,6 +200,64 @@ pub unsafe fn write_cr3(v: u64) {
     unsafe { asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags)) };
 }
 
+/// Whether user FPU state is saved with `xsave` (AVX included) rather than
+/// `fxsave`: read by the entry stubs as a byte.
+#[no_mangle]
+pub static fpu_use_xsave: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The XCR0 every CPU runs with: x87, SSE and, where present, AVX.
+static XCR0: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Turn on `xsave` and AVX state if the CPU has them, so that programs can
+/// use AVX and its registers are saved across every kernel entry. Only the
+/// x87, SSE and AVX components: AVX-512 state would not fit the save area.
+///
+/// # Safety
+/// On the boot CPU, before any thread has saved FPU state, with interrupts
+/// disabled.
+pub unsafe fn enable_xsave() {
+    let (_, _, ecx, _) = cpuid(1, 0);
+    let (has_xsave, has_avx) = (ecx & (1 << 26) != 0, ecx & (1 << 28) != 0);
+    if !has_xsave {
+        return;
+    }
+    let xcr0 = 0b11 | if has_avx { 0b100 } else { 0 };
+    // SAFETY: CPUID reports XSAVE; OSXSAVE enables XGETBV/XSETBV.
+    unsafe {
+        write_cr4(read_cr4() | (1 << 18));
+        xsetbv(xcr0);
+    }
+    // The size of the save area for exactly the enabled components.
+    let (_, size, _, _) = cpuid(0xD, 0);
+    if size as u64 > crate::task::thread::FPU_AREA_SIZE {
+        crate::warn!("xsave: {size}-byte state does not fit; staying with fxsave");
+        return;
+    }
+    XCR0.store(xcr0, core::sync::atomic::Ordering::Relaxed);
+    fpu_use_xsave.store(1, core::sync::atomic::Ordering::Release);
+    crate::info!("fpu: xsave, {} bytes{}", size, if has_avx { ", AVX" } else { "" });
+}
+
+/// The boot CPU's XSAVE setting, on an application processor (whose CR4,
+/// copied from the boot CPU, already has OSXSAVE).
+///
+/// # Safety
+/// On an AP, during bring-up.
+pub unsafe fn enable_xsave_secondary() {
+    let xcr0 = XCR0.load(core::sync::atomic::Ordering::Relaxed);
+    if xcr0 != 0 {
+        // SAFETY: the boot CPU found XSAVE; APs are the same model.
+        unsafe { xsetbv(xcr0) };
+    }
+}
+
+unsafe fn xsetbv(value: u64) {
+    // SAFETY: the caller's contract: CR4.OSXSAVE is set.
+    unsafe {
+        asm!("xsetbv", in("ecx") 0u32, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack))
+    };
+}
+
 /// Read CR4.
 #[inline]
 pub fn read_cr4() -> u64 {
