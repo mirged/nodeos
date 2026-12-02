@@ -28,9 +28,12 @@ of Iron IV`, version 1.20.1):
 | 11 GB, 60,869 files | the data needs a disk of its own |
 | `gameDataPath`: `$LINUX_DATA_HOME/Paradox Interactive/Hearts of Iron IV` | a writable home for settings and saves |
 
-What it will do at run time -- how much memory, how many threads, which GL
-version, whether the engine calls GLX itself or only through SDL -- is not in
-the binary. Milestone 0 measures it.
+What it does at run time is in [hoi4-census.md](hoi4-census.md), milestone 0's
+results: it runs on llvmpipe (OpenGL 4.5 compatibility), on SDL's Wayland
+backend with no X server, with no network and without `whoami`; it holds
+4.3-5.2 GB and 68 threads at the main menu, makes 84 distinct system calls
+(`futex` at 37,000 a second), loads 57 system libraries (206 MiB), and on one
+CPU never finishes loading.
 
 ## 2. How it will run
 
@@ -85,7 +88,7 @@ until then.
 | Loading | NXF only; static musl ELFs converted by `nxfpack` | ELF loader for an interpreter + PIE; `/proc/self/exe`; file mappings | M |
 | File mappings | `mmap` of a file copies it | shared read-only mappings straight from the fs service's pages (`FS_GET_VMO`): 72 MB game, ~100 MB LLVM, 13 MB SDK | M |
 | Threads | musl `clone(CLONE_THREAD)` | glibc's raw `clone`: start a thread from a copy of the parent's frame | S |
-| CPUs | one; per-CPU scheduler machinery exists, APs not started | SMP: start APs, TLB shootdowns, per-CPU timers | L |
+| CPUs | one; per-CPU scheduler machinery exists, APs not started | SMP: start APs, TLB shootdowns, per-CPU timers -- required, the game never loads on one CPU | L |
 | Memory | usable RAM capped at 4 GiB (boot direct map) | > 4 GiB direct map; per-process limits for ELF programs; 8-12 GiB guests | M |
 | FPU | `fxsave` (SSE) per thread | `xsave`/`xrstor`, `XCR0` with AVX: llvmpipe and glibc's string functions are several times faster with AVX2, and `qemu64` must become `-cpu host` | S |
 | Data disk | one NodeFS disk, 256 MiB default | a second, read-only disk for the 11 GB of game data, built once with `tools/nodefs`; the fs service mounting more than one | M |
@@ -129,7 +132,13 @@ Milestone 0's census replaces this list with the real one.
 
 Each one is small enough to finish, and proves itself.
 
-### M0. Rehearsal on the host
+### M0. Rehearsal on the host -- done
+
+Results in [hoi4-census.md](hoi4-census.md); `scripts/build-goldberg.sh` and
+`scripts/hoi4-rehearsal.sh` reproduce them, and `tools/wl-headless` is the
+compositor they use. Every question below came back "yes, it works that
+way", so the rest of the plan stands, with SMP now a requirement. The
+original brief:
 
 On the development machine, under plain Linux, without NodeOS:
 
@@ -183,7 +192,8 @@ unwinding).
 
 * `xsave` with AVX state; `-cpu host` under KVM.
 * SMP: start the application processors; the scheduler's per-CPU queues
-  already exist.
+  already exist. **Required**: on one CPU the game never finishes loading
+  (hoi4-census.md); four is the target.
 * More than 4 GiB of RAM; the launcher's memory limit for ELF programs.
 * `epoll`, `eventfd`, `timerfd`, `memfd_create`, `mremap`.
 
@@ -251,11 +261,10 @@ menu, by screenshot, within a time limit.
 
 ## 6. Risks
 
-* **The engine may call GLX itself**, not only through SDL; it links
-  `libGLX`. M0 finds out. Fallback: an X server (Xvfb-like, built against
-  liblx), with Mesa's Xlib software GLX in the client.
-* **Paradox's SDK may insist on the network.** NodeOS has TCP/IP and DNS;
-  if the SDK needs TLS, curl's state (no TLS library yet, NET.md) applies.
+* ~~The engine may call GLX itself~~: it does not; M0 ran it on Wayland
+  with no X server.
+* ~~Paradox's SDK may insist on the network~~: it does not; M0 ran it
+  offline.
 * **Speed.** Software OpenGL in a VM will be slow on the map. AVX, SMP and
   KVM help; virgl (M8) is the real answer.
 * **Memory.** Several GB for the game, plus private copies of every mapped
