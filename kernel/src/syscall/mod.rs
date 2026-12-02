@@ -99,6 +99,17 @@ pub unsafe extern "C" fn syscall_dispatch(frame: *mut TrapFrame) -> *mut TrapFra
     let number = frame.rax;
     let args = Args::from(frame);
 
+    // A `syscall` from outside the process's native range is not one of
+    // ours: it is a foreign binary's (a Linux program's), and its runtime
+    // answers it. `rip` is the instruction after the two-byte `syscall`.
+    if let Some(process) = sched::current_process() {
+        if !process.is_native(frame.rip.wrapping_sub(2)) {
+            crate::task::upcall::foreign_syscall(frame);
+            sched::preempt_point();
+            return frame as *mut TrapFrame;
+        }
+    }
+
     let result = match Syscall::from_u64(number) {
         Some(syscall) => dispatch(syscall, &args, frame),
         None => Err(Error::NoSyscall),
@@ -183,6 +194,24 @@ fn dispatch(syscall: Syscall, args: &Args, frame: &mut TrapFrame) -> Result<i64,
         Syscall::UpcallReturn => crate::task::upcall::resume(frame, args.a0),
         Syscall::ThreadInterrupt => sys_thread_interrupt(args),
         Syscall::ProcessInterrupt => sys_process_interrupt(args),
+        Syscall::ProcessSetNativeRange => {
+            let (start, end) = (args.a0, args.a1);
+            if start >= end || end > crate::mm::layout::USER_END {
+                return Err(Error::InvalidArgument);
+            }
+            let process = current()?;
+            // The upcall entry must be inside, or its own `upcall_return`
+            // would be diverted back into it.
+            let entry = process.upcall_entry();
+            if entry == 0 || entry < start || entry >= end {
+                return Err(Error::BadState);
+            }
+            if !process.set_native_range(start, end) {
+                return Err(Error::BadState);
+            }
+            Ok(0)
+        }
+        Syscall::ThreadGetFsBase => Ok(sched::current_thread().ok_or(Error::BadState)?.fs_base() as i64),
         Syscall::ThreadSetAltStack => {
             let (base, size) = (args.a0, args.a1);
             if size != 0 && base.checked_add(size).is_none_or(|end| end > crate::mm::layout::USER_END) {
@@ -566,7 +595,13 @@ fn sys_memory_allocate(args: &Args) -> Result<i64, Error> {
     }
     let resizable = args.a1 & 1 != 0;
     let vmo = Vmo::new_anonymous(size, resizable).map_err(|_| Error::NoMemory)?;
-    let rights = vmo.default_rights();
+    let mut rights = vmo.default_rights();
+    // Memory a process can execute is code it can load, which is the LOAD
+    // capability class's authority: a loader for foreign binaries, a JIT.
+    // Without it, a process's own memory objects are data only.
+    if process.granted().contains(CapClass::Load) {
+        rights = rights.or(Rights::EXECUTE);
+    }
     let value = process.install_object(vmo, rights).map_err(map_object_error)?;
     Ok(value.0 as i64)
 }

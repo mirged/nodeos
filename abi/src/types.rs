@@ -371,6 +371,11 @@ pub struct DmaInfo {
 pub const UPCALL_INTERRUPT: u64 = 0;
 /// [`UpcallFrame::kind`]: the thread faulted; see [`UpcallFrame::vector`].
 pub const UPCALL_FAULT: u64 = 1;
+/// [`UpcallFrame::kind`]: the thread executed `syscall` outside its
+/// process's native range. `rax` and the argument registers are as the
+/// instruction left them; the runtime answers in `rax` and resumes with
+/// `upcall_return`.
+pub const UPCALL_SYSCALL: u64 = 2;
 
 /// What the kernel writes on a thread's stack when it diverts the thread to
 /// its process's upcall entry: why, and every general-purpose register of the

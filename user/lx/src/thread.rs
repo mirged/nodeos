@@ -58,6 +58,11 @@ pub(crate) fn thread_pointer() -> u64 {
     // A thread with no FS base yet (the main thread before musl's
     // `__init_tp`) would fault reading `%fs:0`; liblx records the main
     // thread's pointer when it sets it, so ask first.
+    if crate::linux::active() {
+        // A foreign binary's thread pointer need not be at %fs:0 (Go's is
+        // not); the FS base itself identifies the thread.
+        return crate::linux::fs_base();
+    }
     if !crate::fs_base_set() {
         return 0;
     }
@@ -185,7 +190,23 @@ pub unsafe extern "C" fn clone_thread(func: u64, stack: u64, flags: u64, arg: u6
         words.add(2).write(tp);
         words.add(3).write(0);
     }
+    start(__lx_thread_entry as unsafe extern "C" fn() as usize as u64, sp, tp, tid, ctid)
+}
 
+/// Start a thread for a raw `clone` (linux.rs): `entry` on `sp`, with
+/// thread pointer `tp`, reporting its tid at `ptid` and clearing `ctid` at
+/// exit (either may be 0).
+pub fn spawn_raw(entry: u64, sp: u64, tp: u64, ptid: u64, ctid: u64) -> i64 {
+    let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    if ptid != 0 {
+        // SAFETY: the clone contract: `ptid` points at the parent's tid word.
+        unsafe { (ptid as *mut i32).write_volatile(tid) };
+    }
+    start(entry, sp, tp, tid, ctid)
+}
+
+/// Record a thread and create it.
+fn start(entry: u64, sp: u64, tp: u64, tid: i32, ctid: u64) -> i64 {
     // Recorded before the thread can run: it may exit before
     // `thread_create` even returns here. Its signal mask is ours.
     crate::signal::inherit(tp);
@@ -194,7 +215,7 @@ pub unsafe extern "C" fn clone_thread(func: u64, stack: u64, flags: u64, arg: u6
 
     // SAFETY: scalar arguments; the invalid handle is this process, and a
     // null parameter block means the default class.
-    let raw = unsafe { libnode::sys::syscall4(Syscall::ThreadCreate, 0, __lx_thread_entry as unsafe extern "C" fn() as usize as u64, sp, 0) };
+    let raw = unsafe { libnode::sys::syscall4(Syscall::ThreadCreate, 0, entry, sp, 0) };
     match libnode::sys::status(raw) {
         Ok(handle) => {
             // Kept for `tkill`. If the thread has already gone, nobody will

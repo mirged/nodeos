@@ -1230,6 +1230,10 @@ const TCSETS: u64 = 0x5402;
 const TCSETSW: u64 = 0x5403;
 const TCSETSF: u64 = 0x5404;
 const TIOCGWINSZ: u64 = 0x5413;
+const TCGETS2: u64 = 0x802C_542A;
+const TCSETS2: u64 = 0x402C_542B;
+const TCSETSW2: u64 = 0x402C_542C;
+const TCSETSF2: u64 = 0x402C_542D;
 const TIOCGPGRP: u64 = 0x540F;
 /// `c_lflag` bits: line editing with echo, or the program reading keys.
 const ICANON: u32 = 0o2;
@@ -1298,14 +1302,23 @@ pub unsafe fn ioctl(fd: i32, request: u64, arg: *mut u8) -> i64 {
             }
             0
         }
-        TCGETS => {
-            // `struct termios`, 60 bytes: canonical mode with echo, which is
-            // what the console's line input actually does -- unless a program
-            // asked for raw mode with `tcsetattr`, in which case the flags it
-            // asked for are what it reads back.
-            // SAFETY: the Linux contract: `arg` points at a termios.
+        TCGETS | TCGETS2 => {
+            // The kernel's `struct termios`: four flag words, `c_line` and
+            // nineteen control characters, 36 bytes -- not a C library's
+            // larger userspace struct. glibc passes a 36-byte buffer on its
+            // stack, so writing more smashes it. `termios2` adds the two
+            // speeds. The flags: canonical mode with echo, which is what the
+            // console's line input actually does -- unless a program asked
+            // for raw mode with `tcsetattr`, in which case the flags it asked
+            // for are what it reads back.
+            // SAFETY: the Linux contract: `arg` points at a termios (or a
+            // termios2 for TCGETS2).
             unsafe {
-                core::ptr::write_bytes(arg, 0, 60);
+                core::ptr::write_bytes(arg, 0, 36);
+                if request == TCGETS2 {
+                    (arg.add(36) as *mut u32).write_unaligned(38400); // c_ispeed
+                    (arg.add(40) as *mut u32).write_unaligned(38400); // c_ospeed
+                }
                 let words = arg as *mut u32;
                 words.write(0o2400); // c_iflag: ICRNL | IXON
                 words.add(1).write(0o5); // c_oflag: OPOST | ONLCR
@@ -1318,7 +1331,7 @@ pub unsafe fn ioctl(fd: i32, request: u64, arg: *mut u8) -> i64 {
             }
             0
         }
-        TCSETS | TCSETSW | TCSETSF => {
+        TCSETS | TCSETSW | TCSETSF | TCSETS2 | TCSETSW2 | TCSETSF2 => {
             // Only one thing about a termios matters here: whether the program
             // wants the console to edit and echo lines, or wants the keys. The
             // console has no other modes to set, so the rest is read and kept

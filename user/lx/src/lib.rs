@@ -28,6 +28,7 @@ extern crate alloc;
 
 mod errno;
 mod fs;
+mod linux;
 mod mm;
 mod net;
 mod relay;
@@ -186,11 +187,11 @@ pub unsafe extern "C" fn __lx_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e:
 
 /// Calls `SA_RESTART` restarts. Sleeps and waits for a signal never are,
 /// as on Linux.
-fn restartable(n: i64) -> bool {
+pub(crate) fn restartable(n: i64) -> bool {
     !matches!(n, nr::NANOSLEEP | nr::CLOCK_NANOSLEEP | nr::PAUSE | nr::RT_SIGSUSPEND | nr::POLL | nr::PPOLL)
 }
 
-unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+pub(crate) unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
     // SAFETY (for every arm): the pointer arguments come from musl with the
     // meaning the Linux ABI gives them; see `__lx_syscall`.
     unsafe {
@@ -228,7 +229,8 @@ unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i6
             nr::RENAME => fs::renameat(AT_FDCWD, a as *const u8, AT_FDCWD, b as *const u8),
             nr::RENAMEAT => fs::renameat(a as i32, b as *const u8, c as i32, d as *const u8),
             // FAT has no symbolic links, so nothing is one.
-            nr::READLINK | nr::READLINKAT => -EINVAL,
+            nr::READLINK => readlink(a as *const u8, b as *mut u8, c as usize),
+            nr::READLINKAT => readlink(b as *const u8, c as *mut u8, d as usize),
             nr::POLL => fs::poll(a as *mut fs::PollFd, b as usize, c as i32),
             nr::PPOLL => fs::poll(a as *mut fs::PollFd, b as usize, ppoll_timeout(c as *const i64)),
             nr::UMASK => 0o022,
@@ -401,8 +403,11 @@ unsafe fn arch_prctl(code: i32, value: u64) -> i64 {
             }
         }
         ARCH_GET_FS => {
-            // Per thread: musl keeps the thread pointer at `%fs:0`.
-            let base = if fs_base_set() {
+            // Per thread: musl keeps the thread pointer at `%fs:0`; a
+            // foreign binary's may be anywhere, so ask the kernel.
+            let base = if linux::active() {
+                linux::fs_base()
+            } else if fs_base_set() {
                 let tp: u64;
                 // SAFETY: the FS base is set on every thread once it is set.
                 unsafe { core::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, readonly, preserves_flags)) };
@@ -429,6 +434,29 @@ pub(crate) fn exit(code: i32) -> ! {
     fs::flush_mirrors();
     libnode::println!("lx: exited with {code}");
     libnode::exit(code)
+}
+
+/// `readlink`. The only links on NodeOS are `/proc/self/exe` (and
+/// `/proc/<pid>/exe` for this process): the program a Linux binary was
+/// loaded from, which glibc uses for `$ORIGIN`.
+unsafe fn readlink(path: *const u8, out: *mut u8, len: usize) -> i64 {
+    if path.is_null() {
+        return -EFAULT;
+    }
+    // SAFETY: the Linux contract: a NUL-terminated path.
+    let path = unsafe { core::ffi::CStr::from_ptr(path.cast()) }.to_bytes();
+    let own = alloc::format!("/proc/{PID}/exe");
+    if path != b"/proc/self/exe" && path != own.as_bytes() {
+        return -EINVAL;
+    }
+    let target = linux::exe();
+    if target.is_empty() {
+        return -ENOENT;
+    }
+    let n = target.len().min(len);
+    // SAFETY: the Linux contract: `out` has `len` writable bytes.
+    unsafe { core::ptr::copy_nonoverlapping(target.as_ptr(), out, n) };
+    n as i64
 }
 
 /// `kill(pid, signal)`: this process (its own pid, 0 for its group, -1 for

@@ -82,7 +82,7 @@ QEMU_FLAGS   := -machine q35 -cpu $(QEMU_CPU) -smp $(QEMU_SMP) -m $(QEMU_MEM) \
                 -drive file=$(DISK),if=virtio,format=raw
 
 .PHONY: all build kernel tools user modules iso disk run debug sysroot lx lx-apps curl kirc gcc demo-video \
-        test test-fs test-apps test-video test-cc test-edit test-audio test-shell test-shell-parser test-fat-read test-terminal test-doom-libc test-lua \
+        test test-fs test-apps test-video test-cc test-edit test-audio test-shell test-shell-parser test-fat-read test-terminal test-doom-libc test-lua test-linux \
         test-net test-curl test-kirc test-gcc \
         test-shell-features test-editor test-nodefs stress test-stress \
         fmt clippy clean help
@@ -173,7 +173,7 @@ $(SYSROOT)/lib/libc.a: scripts/build-musl.sh $(shell find user/lx/musl -type f)
 # memcpy and friends -- is local, so musl's string functions win and a
 # program with a Rust runtime of its own (a std program) links without
 # duplicate symbols.
-LX_EXPORTS := _start __lx_syscall __lx_clone __lx_clone_resume __lx_unmapself
+LX_EXPORTS := _start __lx_syscall __lx_clone __lx_clone_resume __lx_unmapself __lx_enter_linux
 lx: user
 	@mkdir -p $(LX_DIR)
 	ld -r --whole-archive $(USER_DIR)/liblx.a -o $(LX_DIR)/liblx.o
@@ -318,6 +318,15 @@ test-lua: lx-apps $(ISO) $(DISK)
 	$(DISKTOOL) put $(DISK) $(LX_DIR)/*.nxf /system/commands/
 	@scripts/run-lua-test.sh
 
+# Unmodified Linux binaries, built on the host (static glibc, static PIE,
+# and Go when it is installed), run through the `linux` loader.
+test-linux: lx-apps $(ISO) $(DISK)
+	scripts/build-linux-tests.sh
+	$(DISKTOOL) put $(DISK) $(LX_DIR)/*.nxf /system/commands/
+	$(DISKTOOL) mkdir $(DISK) /home/linux
+	$(DISKTOOL) put $(DISK) build/linux-tests/* /home/linux/
+	@scripts/run-linux-test.sh
+
 # The network stack, without curl in the way: DHCP, a TCP fetch from a server on
 # the host, and a DNS lookup for a name on the internet, driven by `netprobe`.
 test-net: $(ISO) $(DISK)
@@ -447,6 +456,7 @@ help:
 	  '  make test-apps     Run the console apps from the shell' \
 	  '  make test-cc       Compile and run a C program with cc' \
 	  '  make test-lua      Run Lua 5.4 and a C program built against musl' \
+	  '  make test-linux    Run unmodified static Linux binaries (glibc, Go)' \
 	  '  make lx-apps       Build the Linux programs (musl + liblx) into build/lx' \
 	  '  make curl          Build curl from upstream source into build/lx' \
 	  '  make kirc          Build kirc from upstream source into build/lx' \

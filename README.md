@@ -37,7 +37,7 @@ and the whole thing runs in QEMU today.
 | Processes, threads, per-thread kernel stacks with guard pages | working |
 | Modular scheduler: real-time / interactive / normal / background | working |
 | Typed IPC channels, capability transfer, backpressure, call/reply | working |
-| 44-syscall ABI over `SYSCALL`/`iretq`, validated user pointers | working |
+| 46-syscall ABI over `SYSCALL`/`iretq`, validated user pointers | working |
 | NXF executable format, loader, and host packer | working |
 | Userspace runtime (`libnode`) and `init` running in ring 3 | working |
 | Per-process resource namespaces (kernel object + launcher policy) | partial |
@@ -50,6 +50,7 @@ and the whole thing runs in QEMU today.
 | Rust programs using the standard library, via `scripts/lx-cargo` | working: threads, sync, fs, process |
 | Futexes, page-granular `munmap`/`mprotect`, `process_kill`, RTC wall clock, kernel RNG | working |
 | Signals: upcalls into userspace, preemption of user code, Ctrl+C as `SIGINT` | working |
+| Unmodified static Linux binaries (`run /system/commands/linux.nxf <elf>`) | working: static glibc, static PIE |
 | Networking: e1000, ARP/IPv4/TCP/UDP, DHCP, socket service (`docs/NET.md`) | working |
 | Linux sockets and name resolution through liblx | working: curl 8.11, kirc 1.2 |
 | GCC 14.2 and binutils 2.43 running on NodeOS (`docs/GCC.md`) | working: C |

@@ -2,7 +2,7 @@
 
 /// The complete NodeOS syscall set.
 ///
-/// Forty-four entry points. Compare against roughly 350 on Linux: the
+/// Forty-six entry points. Compare against roughly 350 on Linux: the
 /// difference is not minimalism for its own sake, it is that every operation a
 /// Unix kernel performs on behalf of a *policy* -- naming files, resolving
 /// hostnames, deciding who may signal whom -- happens in a userspace service
@@ -122,11 +122,20 @@ pub enum Syscall {
     ProcessInterrupt = 43,
     /// Set the calling thread's alternate stack for upcalls.
     ThreadSetAltStack = 44,
+
+    // ---- Foreign binaries ----------------------------------------------------
+    /// Make every `syscall` instruction outside a range of the calling
+    /// process's code an upcall ([`crate::types::UPCALL_SYSCALL`]) instead
+    /// of a NodeOS syscall: how a Linux binary's own `syscall` instructions
+    /// reach liblx.
+    ProcessSetNativeRange = 45,
+    /// Read the calling thread's `FS` base.
+    ThreadGetFsBase = 46,
 }
 
 impl Syscall {
     /// Highest implemented syscall number.
-    pub const MAX: u64 = Self::ThreadSetAltStack as u64;
+    pub const MAX: u64 = Self::ThreadGetFsBase as u64;
 
     /// Decode a raw syscall number.
     pub const fn from_u64(value: u64) -> Option<Self> {
@@ -179,7 +188,9 @@ impl Syscall {
             41 => Self::UpcallReturn,
             42 => Self::ThreadInterrupt,
             43 => Self::ProcessInterrupt,
-            _ => Self::ThreadSetAltStack,
+            44 => Self::ThreadSetAltStack,
+            45 => Self::ProcessSetNativeRange,
+            _ => Self::ThreadGetFsBase,
         })
     }
 
@@ -231,6 +242,8 @@ impl Syscall {
             Self::ThreadInterrupt => "thread_interrupt",
             Self::ProcessInterrupt => "process_interrupt",
             Self::ThreadSetAltStack => "thread_set_altstack",
+            Self::ProcessSetNativeRange => "process_set_native_range",
+            Self::ThreadGetFsBase => "thread_get_fs_base",
         }
     }
 }

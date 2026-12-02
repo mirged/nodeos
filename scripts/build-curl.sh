@@ -89,7 +89,7 @@ fi
 cp src/curl "$out/curl"
 offenders=$(objdump -d "$out/curl" |
     awk '/^[0-9a-f]+ <.*>:$/ { fn = $2 } /\tsyscall *$/ { print fn }' |
-    sort -u | grep -vE '^<(_R|__libnode_start>|__libnode_main>|__lx_syscall>|__lx_thread_entry>|__lx_final_exit>|__lx_unmapself>|__lx_upcall>)' || true)
+    sort -u | grep -vE '^<(_R|__libnode_start>|__libnode_main>|__lx_syscall>|__lx_thread_entry>|__lx_final_exit>|__lx_unmapself>|__lx_upcall>|__lx_clone_child>|__lx_enter_linux>)' || true)
 if [ -n "$offenders" ]; then
     echo "build-curl: $out/curl issues raw syscalls outside libnode/liblx:" >&2
     echo "$offenders" >&2

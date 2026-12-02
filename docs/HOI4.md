@@ -156,7 +156,17 @@ screen. **If the game will not run under Wayland with llvmpipe here, the
 plan changes before any NodeOS work** (to an X server, or GLX through
 `libGLX` with Mesa's Xlib software path).
 
-### M1. Raw syscalls (MUSL.md phase 7, K9)
+### M1. Raw syscalls (MUSL.md phase 7, K9) -- done for glibc
+
+`make test-linux` runs unmodified static glibc programs (a static
+executable and a static PIE, built on the host) through `linux`: stdio,
+`malloc`, threads through raw `clone`, futexes, `nanosleep`, the wall
+clock, files, `/proc/self/exe` and signals. The Go half is written
+(`user/lx/tests/linux/hello.go`) and runs whenever a Go toolchain is
+installed on the host. Two findings on the way: the kernel never let a
+process make its own memory executable (it now does for processes holding
+the `LOAD` capability class), and liblx's `TCGETS` wrote musl's 60-byte
+`termios` where the kernel's is 36 bytes, which smashed glibc's stack.
 
 * Kernel: a per-process *native range*. A `syscall` instruction whose `rip`
   is outside it is not a NodeOS syscall: the kernel diverts the thread through

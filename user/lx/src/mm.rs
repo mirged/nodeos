@@ -77,13 +77,42 @@ pub unsafe fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: 
     } else {
         0
     };
-    let encoded = map_flags.0 as u64 | ((MapWindow::Heap as u64) << 16);
-    // SAFETY: scalar arguments; the kernel validates the range and the hint.
-    let raw = unsafe { libnode::sys::syscall6(Syscall::MemoryMap, 0, vmo, 0, len, encoded, hint) };
+    let map = |at: u64| {
+        let encoded = map_flags.0 as u64 | ((window_for(at) as u64) << 16);
+        // SAFETY: scalar arguments; the kernel validates the range and the hint.
+        libnode::sys::status(unsafe { libnode::sys::syscall6(Syscall::MemoryMap, 0, vmo, 0, len, encoded, at) })
+    };
+    let mut result = map(hint);
+    // A hint without MAP_FIXED is honoured when that range is free (Go
+    // places its heap this way), and otherwise ignored, as on Linux.
+    if hint == 0 && addr != 0 && addr % PAGE == 0 && addr < USER_TOP {
+        result = map(addr).or_else(|_| map(0));
+    }
     close(vmo);
-    match libnode::sys::status(raw) {
+    match result {
         Ok(base) => base,
         Err(error) => -from_error(error),
+    }
+}
+
+/// The top of the user address space NodeOS maps into.
+const USER_TOP: u64 = 0x0000_7fff_ffff_f000;
+
+/// The NodeOS address window a Linux address falls in: windows are the
+/// sixteen-terabyte slices of the user half (kernel `mm/layout.rs`), and a
+/// fixed mapping has to name the one it lands in. No address means the
+/// heap window, where liblx's own mappings go.
+fn window_for(addr: u64) -> MapWindow {
+    match addr >> 44 {
+        _ if addr == 0 => MapWindow::Heap,
+        0 => MapWindow::Program,
+        1 => MapWindow::Heap,
+        2 => MapWindow::Stack,
+        3 => MapWindow::Shared,
+        4 => MapWindow::Ipc,
+        5 => MapWindow::MappedFile,
+        6 => MapWindow::Device,
+        _ => MapWindow::Runtime,
     }
 }
 

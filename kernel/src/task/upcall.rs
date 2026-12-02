@@ -25,7 +25,7 @@
 
 use alloc::sync::Arc;
 
-use nodeos_abi::types::{UpcallFrame, UPCALL_FAULT, UPCALL_INTERRUPT};
+use nodeos_abi::types::{UpcallFrame, UPCALL_FAULT, UPCALL_INTERRUPT, UPCALL_SYSCALL};
 use nodeos_abi::Error;
 
 use crate::arch::x86_64::trap::TrapFrame;
@@ -133,6 +133,20 @@ pub fn user_fault(frame: &mut TrapFrame) -> bool {
     let address = if frame.vector == 14 { crate::arch::x86_64::cpu::read_cr2() } else { 0 };
     let (vector, error_code) = (frame.vector, frame.error_code);
     divert(frame, UPCALL_FAULT, 0, vector, error_code, address)
+}
+
+/// A `syscall` instruction outside the process's native range: hand it to
+/// the runtime, with the registers as the instruction left them. A process
+/// whose runtime cannot take it ends as if by `SIGSYS` (31).
+pub fn foreign_syscall(frame: &mut TrapFrame) {
+    if divert(frame, UPCALL_SYSCALL, 0, 0, 0, 0) {
+        return;
+    }
+    if let Some(process) = sched::current_process() {
+        crate::warn!("process {}: foreign syscall {} with no upcall to take it", process.pid(), frame.rax);
+        process.terminate(-31);
+        sched::schedule();
+    }
 }
 
 /// `upcall_return(frame_ptr)`: resume the context saved at `frame_ptr`.

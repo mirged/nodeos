@@ -56,6 +56,10 @@ pub struct Process {
     /// 0 when the process has registered none, in which case an interrupt
     /// ends it.
     upcall_entry: AtomicU64,
+    /// `[start, end)` of the code allowed to make NodeOS syscalls; `end == 0`
+    /// means all of it. See `task::upcall` and `process_set_native_range`.
+    native_start: AtomicU64,
+    native_end: AtomicU64,
 }
 
 impl Process {
@@ -75,6 +79,8 @@ impl Process {
             dying: AtomicBool::new(false),
             parent: parent.map(Arc::downgrade).unwrap_or_default(),
             upcall_entry: AtomicU64::new(0),
+            native_start: AtomicU64::new(0),
+            native_end: AtomicU64::new(0),
         });
         process.header.set_name(name);
         Some(process)
@@ -100,6 +106,8 @@ impl Process {
             dying: AtomicBool::new(false),
             parent: Weak::new(),
             upcall_entry: AtomicU64::new(0),
+            native_start: AtomicU64::new(0),
+            native_end: AtomicU64::new(0),
         });
         process.header.set_name("kernel");
         process
@@ -113,6 +121,23 @@ impl Process {
     /// Set the upcall entry point (0 removes it).
     pub fn set_upcall_entry(&self, entry: u64) {
         self.upcall_entry.store(entry, Ordering::Release);
+    }
+
+    /// Restrict NodeOS syscalls to `[start, end)`. Once only: a foreign
+    /// binary must not be able to widen the range it was confined to.
+    pub fn set_native_range(&self, start: u64, end: u64) -> bool {
+        if self.native_end.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        self.native_start.store(start, Ordering::Release);
+        self.native_end.store(end, Ordering::Release);
+        true
+    }
+
+    /// Whether a `syscall` instruction at `rip` is a NodeOS syscall.
+    pub fn is_native(&self, rip: u64) -> bool {
+        let end = self.native_end.load(Ordering::Acquire);
+        end == 0 || (rip >= self.native_start.load(Ordering::Acquire) && rip < end)
     }
 
     /// The first thread that has not exited: where a process-directed

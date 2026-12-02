@@ -31,7 +31,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use libnode::sync::SpinLock;
-use nodeos_abi::types::{UpcallFrame, UPCALL_FAULT};
+use nodeos_abi::types::{UpcallFrame, UPCALL_FAULT, UPCALL_SYSCALL};
 use nodeos_abi::Syscall;
 
 use crate::errno::*;
@@ -399,6 +399,11 @@ fn fault_signal(vector: u64) -> i32 {
 
 /// Called by [`__lx_upcall`] with the frame the kernel wrote.
 extern "C" fn upcall_dispatch(frame: &mut UpcallFrame) {
+    if frame.kind == UPCALL_SYSCALL {
+        // A foreign binary's own `syscall` instruction (linux.rs).
+        crate::linux::syscall(frame);
+        return;
+    }
     let slot = slot();
     if frame.kind == UPCALL_FAULT {
         // Synchronous: the faulting instruction runs again on return, so
