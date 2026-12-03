@@ -37,7 +37,7 @@ and the whole thing runs in QEMU today.
 | Processes, threads, per-thread kernel stacks with guard pages | working |
 | Modular scheduler: real-time / interactive / normal / background | working |
 | Typed IPC channels, capability transfer, backpressure, call/reply | working |
-| 27-syscall ABI over `SYSCALL`/`iretq`, validated user pointers | working |
+| 47-syscall ABI over `SYSCALL`/`iretq`, validated user pointers | working |
 | NXF executable format, loader, and host packer | working |
 | Userspace runtime (`libnode`) and `init` running in ring 3 | working |
 | Per-process resource namespaces (kernel object + launcher policy) | partial |
@@ -46,7 +46,13 @@ and the whole thing runs in QEMU today.
 | Full-screen display/input broker; no desktop, windows or mouse UI | working |
 | Text console, cursor, 512-line scrollback and command shell | working |
 | Doom as an explicitly launched full-screen program (`docs/DOOM.md`) | working |
-| Linux programs: musl over an in-process Linux personality (`docs/MUSL.md`) | working: Lua 5.4 |
+| Linux programs: musl over an in-process Linux personality (`docs/MUSL.md`) | working: Lua 5.4, pthreads |
+| Rust programs using the standard library, via `scripts/lx-cargo` | working: threads, sync, fs, process |
+| Futexes, page-granular `munmap`/`mprotect`, `process_kill`, RTC wall clock, kernel RNG | working |
+| Signals: upcalls into userspace, preemption of user code, Ctrl+C as `SIGINT` | working |
+| SMP: application processors started from the ACPI MADT (QEMU boots 4) | working |
+| RAM above 4 GiB; AVX state saved with `xsave` | working |
+| Unmodified Linux binaries, typed by path at the shell (glibc root at `/system/linux`) | working: static and dynamic glibc, C++, Debian `ls`/`sort`/`sha256sum` |
 | Networking: e1000, ARP/IPv4/TCP/UDP, DHCP, socket service (`docs/NET.md`) | working |
 | Linux sockets and name resolution through liblx | working: curl 8.11, kirc 1.2 |
 | GCC 14.2 and binutils 2.43 running on NodeOS (`docs/GCC.md`) | working: C |
@@ -99,7 +105,7 @@ whole USB device with `lsblk`, then run `sudo dd if=build/nodeos.iso
 of=/dev/sdX bs=4M status=progress oflag=sync` with `/dev/sdX` replaced by the
 correct device (not a partition such as `/dev/sdX1`).
 
-You should see the kernel bring itself up, run 121 self-tests, launch `init`
+You should see the kernel bring itself up, run 136 self-tests, launch `init`
 from an NXF module, and `init` report back from ring 3.
 
 ## The shell
@@ -172,6 +178,7 @@ FAT creation still uses 8.3 names.
 | Ctrl+A / Ctrl+E | Move to the start / end |
 | Ctrl+U / Ctrl+K / Ctrl+W | Erase left / right / previous word |
 | Ctrl+C / Ctrl+L | Cancel the line / clear the screen |
+| Ctrl+C while a program runs | Interrupt it (`SIGINT`; a program without a handler ends) |
 | Tab / Tab twice | Complete commands and paths / show matching choices |
 | Ctrl+Left / Right | Move by word |
 | Ctrl+D | Delete the next character |

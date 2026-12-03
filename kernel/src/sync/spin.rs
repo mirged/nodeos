@@ -54,6 +54,9 @@ impl<T: ?Sized> SpinLock<T> {
             // Test-and-test-and-set: spin on a plain load so the cache line
             // stays shared instead of ping-ponging in the Modified state.
             while self.locked.load(Ordering::Relaxed) {
+                // The holder may be waiting for this CPU to flush its TLB
+                // (`smp::shootdown`), with interrupts off on both sides.
+                crate::arch::x86_64::smp::service_flush();
                 hint::spin_loop();
             }
         }

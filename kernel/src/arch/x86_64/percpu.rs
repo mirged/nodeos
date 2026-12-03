@@ -51,6 +51,9 @@ pub struct PerCpu {
     pub ticks: AtomicU64,
     /// Depth of nested page faults; >1 means the fault handler itself faulted.
     pub fault_depth: AtomicU32,
+    /// Another CPU changed page tables this CPU may have cached, and is
+    /// waiting for it to flush its TLB (`smp::shootdown`).
+    pub flush_request: AtomicBool,
 }
 
 // SAFETY: every field is either atomic or only touched by the owning CPU (with
@@ -73,6 +76,7 @@ impl PerCpu {
             interrupt_count: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
             fault_depth: AtomicU32::new(0),
+            flush_request: AtomicBool::new(false),
         }
     }
 }

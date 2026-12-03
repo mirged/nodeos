@@ -3,6 +3,10 @@
 use nodeos_abi::Error;
 
 pub const ENOENT: i64 = 2;
+pub const ENXIO: i64 = 6;
+pub const EISCONN: i64 = 106;
+pub const ESRCH: i64 = 3;
+pub const EINTR: i64 = 4;
 pub const EAGAIN: i64 = 11;
 pub const EIO: i64 = 5;
 pub const EBADF: i64 = 9;
@@ -46,6 +50,9 @@ pub fn from_error(error: Error) -> i64 {
         Error::BadAddress => EFAULT,
         Error::PeerClosed => EPIPE,
         Error::NoSyscall | Error::NotSupported => ENOSYS,
+        // A blocking call a signal ended (the kernel's interrupt), or a
+        // console read Ctrl+C abandoned.
+        Error::Interrupted | Error::Cancelled => EINTR,
         _ => EIO,
     }
 }

@@ -35,6 +35,8 @@ pub enum ChannelError {
     TimedOut,
     /// This endpoint has been closed.
     Closed,
+    /// The waiting thread was interrupted (`task::upcall`).
+    Interrupted,
 }
 
 impl From<MessageError> for ChannelError {
@@ -205,6 +207,9 @@ impl Channel {
             };
             // Park *before* re-checking, so a message that arrives in the gap
             // wakes us instead of being missed.
+            if thread.upcall_pending() {
+                return Err(ChannelError::Interrupted);
+            }
             self.header.signals().queue().park(&thread);
             if self.inbox.lock().queue.is_empty() && !self.is_peer_closed() {
                 crate::sched::block_current();
@@ -296,6 +301,12 @@ impl Channel {
             let Some(thread) = crate::sched::current_thread() else {
                 return Err(ChannelError::Empty);
             };
+            // An interrupted call gives up on its reply. If the server
+            // answers anyway, the reply stays queued under a txid nobody
+            // asks for again; `call` only ever takes its own.
+            if thread.upcall_pending() {
+                return Err(ChannelError::Interrupted);
+            }
             self.header.signals().queue().park(&thread);
             // Re-check under the parked state so a reply that arrived while we
             // were registering does not leave us asleep forever.

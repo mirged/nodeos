@@ -70,9 +70,12 @@ Process   AddressSpace   Vmo      Channel   Thread
 Timer     Irq            Device   Namespace   Job
 ```
 
-That is the complete list of kernel object types, and the syscall surface is 24
-entry points. There is no `open`, `read`, `write`, `socket`, `ioctl`, `signal`,
-`fork` or `errno`.
+That is the complete list of kernel object types, and the syscall surface is 47
+entry points (`abi/src/syscall.rs`), the last few of them -- futexes,
+page-range `unmap`/`protect`, `process_kill`, the wall clock, random bytes and
+upcalls into a thread's own runtime -- mechanisms a C runtime's threads and memory allocator are built on
+(docs/MUSL.md, §3). There is no `open`, `read`, `write`, `socket`, `ioctl`,
+`signal`, `fork` or `errno`.
 
 Filesystems, networking, terminals, device drivers and graphics are **userspace
 processes** reached by sending typed messages to a channel. A driver that
@@ -279,8 +282,11 @@ a strictly narrower view.
 
 Honesty about the boundary is part of the design document.
 
-* **SMP.** All the per-CPU machinery, IPIs, affinity masks and per-CPU run
-  queues exist and are used; application processors are not yet started.
+* **SMP is basic.** Application processors are started from the ACPI MADT
+  (`arch/x86_64/smp.rs`) and run the scheduler; QEMU boots four. A thread
+  is placed on the least busy CPU when it becomes runnable, but idle CPUs
+  do not steal work from busy ones, and TLB shootdowns flush the whole TLB
+  of every other CPU rather than the pages that changed.
 * **Symbolic relocation.** The NXF loader applies `RELATIVE` relocations.
   `ABSOLUTE64` and `PC_RELATIVE32` need an export table from a dependency, and
   the loader refuses them rather than writing a plausible wrong address.
@@ -289,8 +295,9 @@ Honesty about the boundary is part of the design document.
 * **Persistent storage.** NodeFS, the copy-on-write design below, is
   implemented and is what the disk holds (docs/FILESYSTEM.md). Snapshots
   and a separate block-device process are not done yet.
-* **Timers as objects.** `Timer` is in the object enum; `wait` with a deadline
-  currently polls at scheduler granularity rather than arming a timer.
+* **Timers as objects.** `Timer` is in the object enum but has no
+  syscalls; a `wait` or `futex_wait` with a deadline puts the thread on the
+  clock's sleeper list, checked every tick, instead of arming a timer.
 
 ### The persistent filesystem, as designed
 

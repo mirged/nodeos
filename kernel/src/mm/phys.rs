@@ -197,6 +197,33 @@ impl Buddy {
         Some(pfn)
     }
 
+    /// [`Self::alloc`], but only a block that lies entirely below
+    /// `limit` (a frame number): for devices that cannot address all of RAM.
+    fn alloc_below(&mut self, order: usize, limit: Pfn) -> Option<Pfn> {
+        for current in order..MAX_ORDER {
+            let mut pfn = self.free_lists[current];
+            while pfn != NO_FRAME {
+                if pfn + (1 << current) <= limit {
+                    self.list_remove(pfn, current);
+                    let mut level = current;
+                    while level > order {
+                        level -= 1;
+                        self.list_push(pfn + (1 << level), level);
+                    }
+                    // SAFETY: `pfn` is a tracked frame taken off a free list.
+                    let frame = unsafe { self.frame(pfn) };
+                    frame.order.store(order as u8, Ordering::Relaxed);
+                    frame.refcount.store(1, Ordering::Relaxed);
+                    self.free_pages -= 1 << order;
+                    return Some(pfn);
+                }
+                // SAFETY: `pfn` is on a free list.
+                pfn = unsafe { self.frame(pfn) }.next.load(Ordering::Relaxed);
+            }
+        }
+        None
+    }
+
     fn free(&mut self, pfn: Pfn, order: usize) {
         debug_assert!(pfn < self.max_pfn);
         debug_assert_eq!(pfn as usize & ((1 << order) - 1), 0, "misaligned buddy free");
@@ -335,10 +362,12 @@ pub unsafe fn init(boot_info: &BootInfo, kernel_phys_start: u64, kernel_phys_end
             max_phys = max_phys.max(region.end());
         }
     }
-    // The bootstrap page tables direct-map only the low 4 GiB; anything above
-    // that becomes available after `mm::init` rebuilds the map.
+    // The bootstrap page tables direct-map only the low 4 GiB, so only frames
+    // below that are handed out now; the rest join through
+    // [`add_high_memory`] once `mm::init` has mapped all of RAM. The frame
+    // database covers everything from the start.
     let boot_map_limit = 4u64 * 1024 * 1024 * 1024;
-    let max_pfn = phys_to_pfn(max_phys.min(boot_map_limit));
+    let max_pfn = phys_to_pfn(max_phys);
     assert!(max_pfn > 0, "firmware reported no usable memory");
 
     // ---- 3. Bump-allocate the frame database -----------------------------
@@ -411,6 +440,43 @@ pub unsafe fn init(boot_info: &BootInfo, kernel_phys_start: u64, kernel_phys_end
         db_bytes / 1024,
         db_phys
     );
+}
+
+/// Hand the allocator the usable RAM above 4 GiB.
+///
+/// # Safety
+/// Once, after `mm::init` has direct-mapped all of RAM (the frames are
+/// written to as soon as they are allocated), and after anything that needs
+/// a frame below 4 GiB without asking for one -- the application
+/// processors' trampoline page table -- has been allocated.
+pub unsafe fn add_high_memory(boot_info: &BootInfo) {
+    let low = 4u64 * 1024 * 1024 * 1024;
+    let mut buddy = ALLOCATOR.lock();
+    let before = buddy.managed_pages;
+    for region in boot_info.memory_map() {
+        if region.kind != RegionKind::Usable || region.end() <= low {
+            continue;
+        }
+        let start = region.base.max(low);
+        let start_pfn = phys_to_pfn((start + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1));
+        let end_pfn = phys_to_pfn(region.end() & !(PAGE_SIZE as u64 - 1)).min(buddy.max_pfn);
+        if end_pfn > start_pfn {
+            buddy.add_range(start_pfn, end_pfn);
+        }
+    }
+    let added = buddy.managed_pages - before;
+    MANAGED_PAGES.store(buddy.managed_pages, Ordering::Relaxed);
+    drop(buddy);
+    if added > 0 {
+        crate::info!("frame allocator: {} MiB above 4 GiB added", added * PAGE_SIZE as u64 / (1024 * 1024));
+    }
+}
+
+/// Allocate `2^order` contiguous frames below 4 GiB, for a device that can
+/// only address 32 bits.
+pub fn alloc_order_low(order: usize) -> Option<Pfn> {
+    assert!(order < MAX_ORDER, "buddy order {order} exceeds MAX_ORDER");
+    ALLOCATOR.lock().alloc_below(order, phys_to_pfn(4u64 * 1024 * 1024 * 1024))
 }
 
 /// Find `pages` contiguous, usable, unreserved frames for the frame database.

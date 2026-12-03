@@ -113,6 +113,7 @@ fn run_inner(
             }
         }
     }
+    crate::clear_interrupt(console);
     let (served, handed) = Channel::create()?;
     let launched =
         libnode::session::launch(&handed, fs, display, audio, network, path, args, environment);
@@ -141,6 +142,7 @@ fn run_inner(
                 observed: 0,
                 _reserved: 0,
             },
+            WaitItem { handle: console.handle().raw(), wanted: proto::CONSOLE_INTERRUPT_SIGNAL, observed: 0, _reserved: 0 },
         ];
         if libnode::wait(&mut items, 0).is_err() {
             break;
@@ -165,6 +167,7 @@ fn run_inner(
         if items[1].observed & Signals::PROCESS_TERMINATED.0 != 0 {
             break;
         }
+        crate::forward_interrupt(console, &process, items[2].observed);
     }
     if let Some(output) = output {
         finish(fs, output);
@@ -208,7 +211,10 @@ fn serve(
     captured: Option<&mut Vec<u8>>,
     capture_overflow: &mut bool,
 ) {
-    let reply = match (request.kind, output, input) {
+    // Standard error is redirected with standard output, as it always was
+    // here, and shown as plain text otherwise.
+    let kind = if request.kind == proto::CONSOLE_WRITE_ERROR { proto::CONSOLE_WRITE_TEXT } else { request.kind };
+    let reply = match (kind, output, input) {
         (proto::CONSOLE_WRITE_TEXT, Some(output), _) => {
             let mut status = Ok(());
             for chunk in request.payload.chunks(32768) {
@@ -236,7 +242,7 @@ fn serve(
             }
         }
         (proto::CONSOLE_WRITE_TEXT, None, _) => match console.call_with(
-            Message::new(request.kind).with_payload(&request.payload),
+            Message::new(kind).with_payload(&request.payload),
             REQUEST_CAPACITY,
             0,
         ) {

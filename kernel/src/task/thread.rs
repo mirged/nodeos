@@ -99,7 +99,9 @@ static NEXT_TID: AtomicU64 = AtomicU64::new(1);
 /// return to it. Kernel-mode entries are exempt because the kernel runs with
 /// interrupts disabled (see `docs/ARCHITECTURE.md`), so no kernel SSE
 /// operation can be interrupted part-way.
-pub const FPU_AREA_SIZE: u64 = 512;
+/// Room for the `xsave` image of x87, SSE and AVX state (832 bytes), or
+/// the 512-byte `fxsave` image on a CPU without XSAVE.
+pub const FPU_AREA_SIZE: u64 = 1024;
 
 /// Base of the FPU save area at the top of a kernel stack -- which is also the
 /// highest address the stack itself may use, since the area sits above it.
@@ -108,7 +110,8 @@ pub const FPU_AREA_SIZE: u64 = 512;
 /// read to get a kernel stack, so preserving the state costs no new per-CPU
 /// bookkeeping.
 pub fn fpu_area(raw_stack_top: u64) -> u64 {
-    (raw_stack_top - FPU_AREA_SIZE) & !0xF
+    // 64-byte aligned, as `xsave` requires.
+    (raw_stack_top - FPU_AREA_SIZE) & !0x3F
 }
 
 /// Write a valid, empty `FXSAVE` image, so that a restore is well defined even
@@ -183,6 +186,19 @@ pub struct Thread {
     /// thread's value on a switch. A C runtime keeps its thread control block
     /// here -- musl reads `%fs:0` for `errno` and `pthread_self`.
     fs_base: AtomicU64,
+    /// Interrupt bits raised by `thread_interrupt`/`process_interrupt` and
+    /// not yet delivered: the next return to user mode diverts the thread to
+    /// its process's upcall entry with them (`task::upcall`).
+    upcall_pending: AtomicU64,
+    /// An alternate stack for upcalls, `(base, size)`, or size 0 for none.
+    altstack_base: AtomicU64,
+    altstack_size: AtomicU64,
+    /// Whether a CPU is executing on this thread's kernel stack: from the
+    /// moment the scheduler picks it until the next thread on that CPU has
+    /// finished switching away from it. A thread that is woken (on any CPU)
+    /// must not be switched to again before this clears, or two CPUs would
+    /// share one stack. See `sched::wake` and `sched::finish_switch`.
+    on_cpu: AtomicBool,
 }
 
 // SAFETY: `saved_rsp` is only touched by the scheduler, with interrupts
@@ -199,6 +215,43 @@ impl Thread {
     /// loading it into the MSR if this thread is the one running.
     pub fn set_fs_base(&self, value: u64) {
         self.fs_base.store(value, Ordering::Relaxed);
+    }
+
+    /// Whether a CPU is still executing on this thread's stack.
+    pub fn on_cpu(&self) -> bool {
+        self.on_cpu.load(Ordering::Acquire)
+    }
+
+    /// Record that a CPU is (or is no longer) executing on this thread.
+    pub fn set_on_cpu(&self, value: bool) {
+        self.on_cpu.store(value, Ordering::Release);
+    }
+
+    /// Raise interrupt bits for delivery on the next return to user mode.
+    pub fn raise_upcall(&self, bits: u64) {
+        self.upcall_pending.fetch_or(bits, Ordering::AcqRel);
+    }
+
+    /// Whether interrupt bits are waiting: a blocking call should end early.
+    pub fn upcall_pending(&self) -> bool {
+        self.upcall_pending.load(Ordering::Acquire) != 0
+    }
+
+    /// Take every pending interrupt bit.
+    pub fn take_upcall(&self) -> u64 {
+        self.upcall_pending.swap(0, Ordering::AcqRel)
+    }
+
+    /// The alternate upcall stack, `(base, size)`; size 0 means none.
+    pub fn altstack(&self) -> (u64, u64) {
+        (self.altstack_base.load(Ordering::Relaxed), self.altstack_size.load(Ordering::Relaxed))
+    }
+
+    /// Set (or, with size 0, remove) the alternate upcall stack.
+    pub fn set_altstack(&self, base: u64, size: u64) {
+        self.altstack_size.store(0, Ordering::Relaxed);
+        self.altstack_base.store(base, Ordering::Relaxed);
+        self.altstack_size.store(size, Ordering::Relaxed);
     }
 
     /// Create a thread that will run `entry` inside `process`.
@@ -258,6 +311,10 @@ impl Thread {
             timeslice_ns: AtomicU64::new(0),
             wake_pending: AtomicBool::new(false),
             fs_base: AtomicU64::new(0),
+            upcall_pending: AtomicU64::new(0),
+            altstack_base: AtomicU64::new(0),
+            altstack_size: AtomicU64::new(0),
+            on_cpu: AtomicBool::new(false),
         });
         thread.header.set_name(name);
         process.add_thread(&thread);
@@ -286,6 +343,11 @@ impl Thread {
             timeslice_ns: AtomicU64::new(0),
             wake_pending: AtomicBool::new(false),
             fs_base: AtomicU64::new(0),
+            upcall_pending: AtomicU64::new(0),
+            altstack_base: AtomicU64::new(0),
+            altstack_size: AtomicU64::new(0),
+            // An adopted context is the one executing.
+            on_cpu: AtomicBool::new(true),
         });
         thread.header.set_name(name);
         process.add_thread(&thread);
@@ -434,7 +496,9 @@ impl KernelObject for Thread {
 /// caller. It must never return.
 extern "C" fn thread_trampoline() -> ! {
     // The scheduler switched to us with interrupts disabled; from here on this
-    // thread is an ordinary interruptible context.
+    // thread is an ordinary interruptible context. The thread we switched
+    // away from is off its stack now.
+    crate::sched::finish_switch();
     let thread = crate::sched::current_thread().expect("trampoline without a current thread");
     thread.set_state(ThreadState::Running);
 

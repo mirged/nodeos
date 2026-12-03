@@ -1,5 +1,6 @@
 //! Kernel synchronisation primitives.
 
+pub mod futex;
 pub mod once;
 pub mod spin;
 

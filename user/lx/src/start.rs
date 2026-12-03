@@ -63,6 +63,7 @@ fn start(mut env: Env) -> i32 {
     while let Some(handle) = env.take_extra(0) {
         session.push(handle);
     }
+    crate::signal::init();
     crate::fs::init(session.first().map(|h| h.raw().0), session.get(1).map(|h| h.raw().0), env.var("PWD"));
     // The launcher puts the network channel last, and only when it granted the
     // NETWORK capability: a program the shell started with no network service
@@ -73,6 +74,20 @@ fn start(mut env: Env) -> i32 {
         None
     };
     crate::net::init(network);
+    // The display connection comes third, when the shell started this
+    // program on the screen (it is what doom and video use too).
+    if session.len() >= 3 {
+        crate::wl::set_display(session[2].raw().0);
+    }
+    if env.var("LX_TRACE").is_some() {
+        crate::TRACE.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    if env.var("LX_STATS").is_some() {
+        crate::STATS.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    if env.var("LX_WL_TRACE").is_some() {
+        crate::wl::TRACE.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     core::mem::forget(session);
 
     // NUL-terminated copies of the arguments and environment, which musl and
@@ -95,9 +110,7 @@ fn start(mut env: Env) -> i32 {
 
     // AT_RANDOM: sixteen bytes musl takes its stack-protector canary from.
     let random = Vec::leak(alloc::vec![0u8; 16]);
-    for byte in random.iter_mut() {
-        *byte = crate::random_u64() as u8;
-    }
+    crate::fill_random(random);
 
     // SAFETY: `lx.ld` maps the ELF header at `__ehdr_start`; the program
     // header table follows it in the same segment.

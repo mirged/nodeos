@@ -2,7 +2,7 @@
 
 /// The complete NodeOS syscall set.
 ///
-/// Thirty entry points. Compare against roughly 350 on Linux: the
+/// Forty-seven entry points. Compare against roughly 350 on Linux: the
 /// difference is not minimalism for its own sake, it is that every operation a
 /// Unix kernel performs on behalf of a *policy* -- naming files, resolving
 /// hostnames, deciding who may signal whom -- happens in a userspace service
@@ -91,11 +91,62 @@ pub enum Syscall {
     /// Set a thread's `FS` base: the userspace thread pointer that a C
     /// runtime's TLS hangs off.
     ThreadSetFsBase = 32,
+
+    // ---- Threads and memory, for a C runtime --------------------------------
+    /// Block while the `u32` at an address still holds an expected value.
+    FutexWait = 33,
+    /// Wake threads blocked in `futex_wait` on an address.
+    FutexWake = 34,
+    /// Remove the mappings of a page range, splitting regions at its edges.
+    MemoryUnmapRange = 35,
+    /// Change the permissions of a page range, up to what the handle that
+    /// created each mapping allowed.
+    MemoryProtectRange = 36,
+    /// Terminate another process.
+    ProcessKill = 37,
+    /// Read the wall clock, in nanoseconds since the Unix epoch.
+    ClockRealtime = 38,
+    /// Fill a buffer with random bytes.
+    Entropy = 39,
+
+    // ---- Interrupts: asynchronous upcalls into userspace -------------------
+    /// Set the calling process's upcall entry point (0 removes it).
+    UpcallRegister = 40,
+    /// Resume the context an upcall interrupted, from its [`UpcallFrame`].
+    ///
+    /// [`UpcallFrame`]: crate::types::UpcallFrame
+    UpcallReturn = 41,
+    /// Raise interrupt bits on a thread.
+    ThreadInterrupt = 42,
+    /// Raise interrupt bits on a process (one of its threads).
+    ProcessInterrupt = 43,
+    /// Set the calling thread's alternate stack for upcalls.
+    ThreadSetAltStack = 44,
+
+    // ---- Foreign binaries ----------------------------------------------------
+    /// Make every `syscall` instruction outside a range of the calling
+    /// process's code an upcall ([`crate::types::UPCALL_SYSCALL`]) instead
+    /// of a NodeOS syscall: how a Linux binary's own `syscall` instructions
+    /// reach liblx.
+    ProcessSetNativeRange = 45,
+    /// Read the calling thread's `FS` base.
+    ThreadGetFsBase = 46,
+    /// How many CPUs run the scheduler.
+    CpuCount = 47,
+    /// The permissions of the mapping covering an address, as `MapFlags`
+    /// bits, or `NotFound` if nothing is mapped there (Linux's `mincore`).
+    MemoryQuery = 48,
+    /// Machine memory, in bytes: `which` 0 is all usable RAM, 1 what is
+    /// free (Linux's `sysinfo` and `/proc/meminfo`).
+    MemoryStats = 49,
+    /// `memory_discard(space, address, len)`: the pages of a private range
+    /// are thrown away and read back as zeros (Linux `MADV_DONTNEED`).
+    MemoryDiscard = 50,
 }
 
 impl Syscall {
     /// Highest implemented syscall number.
-    pub const MAX: u64 = Self::ThreadSetFsBase as u64;
+    pub const MAX: u64 = Self::MemoryDiscard as u64;
 
     /// Decode a raw syscall number.
     pub const fn from_u64(value: u64) -> Option<Self> {
@@ -136,7 +187,25 @@ impl Syscall {
             28 => Self::DevicePioRead,
             29 => Self::DevicePioWrite,
             30 => Self::DeviceDmaAlloc,
-            _ => Self::ThreadSetFsBase,
+            32 => Self::ThreadSetFsBase,
+            33 => Self::FutexWait,
+            34 => Self::FutexWake,
+            35 => Self::MemoryUnmapRange,
+            36 => Self::MemoryProtectRange,
+            37 => Self::ProcessKill,
+            38 => Self::ClockRealtime,
+            39 => Self::Entropy,
+            40 => Self::UpcallRegister,
+            41 => Self::UpcallReturn,
+            42 => Self::ThreadInterrupt,
+            43 => Self::ProcessInterrupt,
+            44 => Self::ThreadSetAltStack,
+            45 => Self::ProcessSetNativeRange,
+            46 => Self::ThreadGetFsBase,
+            47 => Self::CpuCount,
+            48 => Self::MemoryQuery,
+            49 => Self::MemoryStats,
+            _ => Self::MemoryDiscard,
         })
     }
 
@@ -176,6 +245,24 @@ impl Syscall {
             Self::DevicePioWrite => "device_pio_write",
             Self::DeviceDmaAlloc => "device_dma_alloc",
             Self::ThreadSetFsBase => "thread_set_fs_base",
+            Self::FutexWait => "futex_wait",
+            Self::FutexWake => "futex_wake",
+            Self::MemoryUnmapRange => "memory_unmap_range",
+            Self::MemoryProtectRange => "memory_protect_range",
+            Self::ProcessKill => "process_kill",
+            Self::ClockRealtime => "clock_realtime",
+            Self::Entropy => "entropy",
+            Self::UpcallRegister => "upcall_register",
+            Self::UpcallReturn => "upcall_return",
+            Self::ThreadInterrupt => "thread_interrupt",
+            Self::ProcessInterrupt => "process_interrupt",
+            Self::ThreadSetAltStack => "thread_set_altstack",
+            Self::ProcessSetNativeRange => "process_set_native_range",
+            Self::ThreadGetFsBase => "thread_get_fs_base",
+            Self::CpuCount => "cpu_count",
+            Self::MemoryQuery => "memory_query",
+            Self::MemoryStats => "memory_stats",
+            Self::MemoryDiscard => "memory_discard",
         }
     }
 }

@@ -1,9 +1,11 @@
-//! Monotonic time.
+//! Monotonic and wall-clock time.
 //!
-//! NodeOS exposes exactly one clock to userspace: a monotonic nanosecond
-//! counter since boot, readable through the `clock` syscall. Wall-clock time,
-//! time zones and calendars are a userspace service's problem -- the kernel has
-//! no business knowing what a leap second is.
+//! The kernel's clock is a monotonic nanosecond counter since boot, readable
+//! through the `clock` syscall. The only wall-clock fact it keeps is one
+//! number: what the battery-backed RTC said at boot, as nanoseconds since the
+//! Unix epoch, which `clock_realtime` adds to the monotonic clock. Time zones,
+//! calendars and setting the clock are a userspace service's problem -- the
+//! kernel has no business knowing what a leap second is.
 //!
 //! The counter is the TSC, calibrated against the PIT at boot. On every CPU
 //! NodeOS targets the TSC is invariant (constant rate, unaffected by power
@@ -28,6 +30,8 @@ pub const NANOS_PER_MICRO: u64 = 1_000;
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static TSC_AT_BOOT: AtomicU64 = AtomicU64::new(0);
 static TSC_INVARIANT: AtomicBool = AtomicBool::new(false);
+/// Unix time in nanoseconds at the instant the monotonic clock read zero.
+static REALTIME_AT_BOOT_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the CPU advertises an invariant TSC.
 pub fn tsc_is_invariant() -> bool {
@@ -60,6 +64,15 @@ pub unsafe fn init() {
     TSC_HZ.store(hz, Ordering::Release);
     TSC_AT_BOOT.store(end, Ordering::Release);
 
+    // SAFETY: the caller guarantees exclusive use of the legacy I/O ports,
+    // and nothing else in the kernel touches the CMOS.
+    if let Some(unix_seconds) = unsafe { read_rtc() } {
+        REALTIME_AT_BOOT_NS.store(unix_seconds.saturating_mul(NANOS_PER_SEC), Ordering::Release);
+        crate::info!("clock: RTC reads {} seconds since the epoch", unix_seconds);
+    } else {
+        crate::warn!("clock: no usable RTC; the wall clock starts at the epoch");
+    }
+
     crate::info!(
         "clock: TSC {}.{:03} GHz{}",
         hz / 1_000_000_000,
@@ -88,6 +101,95 @@ pub fn now_ns() -> u64 {
     let seconds = elapsed / hz;
     let remainder = elapsed % hz;
     seconds * NANOS_PER_SEC + (remainder * NANOS_PER_SEC) / hz
+}
+
+/// Nanoseconds since the Unix epoch: the RTC's reading at boot plus the
+/// monotonic clock since. Never goes backwards, because nothing sets it.
+pub fn realtime_ns() -> u64 {
+    REALTIME_AT_BOOT_NS.load(Ordering::Acquire).saturating_add(now_ns())
+}
+
+/// Read the MC146818-compatible CMOS clock as seconds since the Unix epoch.
+///
+/// Waits out an update in progress, then reads twice until two reads agree,
+/// which is the documented way to avoid a torn read across a seconds
+/// rollover. Handles BCD and binary encodings and the 12-hour mode. The RTC
+/// is assumed to hold UTC, which is what QEMU and most hypervisors provide.
+///
+/// # Safety
+/// Must run with exclusive use of ports 0x70/0x71.
+unsafe fn read_rtc() -> Option<u64> {
+    use crate::arch::x86_64::port::{inb, outb};
+
+    unsafe fn register(index: u8) -> u8 {
+        // SAFETY: the caller owns the CMOS ports. Bit 7 of the index port is
+        // the NMI mask; leave NMIs enabled.
+        unsafe {
+            outb(0x70, index & 0x7F);
+            inb(0x71)
+        }
+    }
+    unsafe fn snapshot() -> [u8; 7] {
+        // SAFETY: forwarded.
+        unsafe {
+            let mut spins = 0;
+            while register(0x0A) & 0x80 != 0 && spins < 1_000_000 {
+                spins += 1;
+            }
+            [register(0x00), register(0x02), register(0x04), register(0x07), register(0x08), register(0x09), register(0x32)]
+        }
+    }
+
+    // SAFETY: forwarded.
+    let raw = unsafe {
+        let mut last = snapshot();
+        let mut tries = 0;
+        loop {
+            let next = snapshot();
+            if next == last || tries > 8 {
+                break next;
+            }
+            last = next;
+            tries += 1;
+        }
+    };
+    // SAFETY: forwarded.
+    let status_b = unsafe { register(0x0B) };
+    let binary = status_b & 0x04 != 0;
+    let hour_24 = status_b & 0x02 != 0;
+    let decode = |value: u8| if binary { value as u64 } else { ((value >> 4) * 10 + (value & 0x0F)) as u64 };
+
+    let second = decode(raw[0]);
+    let minute = decode(raw[1]);
+    let pm = raw[2] & 0x80 != 0;
+    let mut hour = decode(raw[2] & 0x7F);
+    if !hour_24 {
+        hour %= 12;
+        if pm {
+            hour += 12;
+        }
+    }
+    let day = decode(raw[3]);
+    let month = decode(raw[4]);
+    let century = if raw[6] != 0 && raw[6] != 0xFF { decode(raw[6]) } else { 20 };
+    let year = century * 100 + decode(raw[5]);
+
+    if !(1..=31).contains(&day) || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 60 || year < 1970 {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// Days from 1970-01-01 to the given proleptic Gregorian date (Howard
+/// Hinnant's `days_from_civil`, restricted to dates after the epoch).
+fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year / 400;
+    let year_of_era = year - era * 400;
+    let month_index = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// Microseconds since [`init`].

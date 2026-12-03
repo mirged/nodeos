@@ -187,8 +187,15 @@ isr_common:
        Without this a fault taken between a compiler-emitted `movups` load and
        its matching store returns with the wrong `xmm0`, and the retried store
        writes kernel leftovers into the program's memory.                   */
-    mov     rax, gs:[16]
-    fxsave64 [rax]
+    mov     rcx, gs:[16]
+    cmp     byte ptr [rip + fpu_use_xsave], 0
+    je      3f
+    mov     eax, -1
+    mov     edx, -1
+    xsave64 [rcx]
+    jmp     4f
+3:  fxsave64 [rcx]
+4:
 1:
     cld                                 /* SysV requires DF clear           */
     mov     rdi, rsp                    /* &TrapFrame                       */
@@ -205,8 +212,15 @@ isr_common:
     /* Restore the state saved on the way in, reading `gs:[16]` while GS is
        still the kernel's. `rax` is scratch here: the `pop rax` below puts the
        thread's own value back.                                             */
-    mov     rax, gs:[16]
-    fxrstor64 [rax]
+    mov     rcx, gs:[16]
+    cmp     byte ptr [rip + fpu_use_xsave], 0
+    je      5f
+    mov     eax, -1
+    mov     edx, -1
+    xrstor64 [rcx]
+    jmp     6f
+5:  fxrstor64 [rcx]
+6:
     swapgs
 2:
     pop     r15
@@ -388,6 +402,16 @@ pub unsafe extern "C" fn trap_dispatch(frame: *mut TrapFrame) -> *mut TrapFrame 
         // SAFETY: we are inside the handler for `vector`, and this is the
         // single acknowledgement for it.
         unsafe { super::interrupt::end_of_interrupt(vector) };
+    }
+
+    if frame.from_user() {
+        // User code is preemptible anywhere: a timeslice that ran out while
+        // a program was computing ends here, not at its next syscall, which
+        // a loop that makes none would never reach. The interrupt has been
+        // acknowledged, and this is the thread's own kernel stack with no
+        // locks held, so switching away is safe.
+        crate::sched::preempt_point();
+        crate::task::upcall::deliver_pending(frame);
     }
 
     frame as *mut TrapFrame

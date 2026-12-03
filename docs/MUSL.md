@@ -11,21 +11,29 @@ change, and why each change is still a mechanism rather than a return to Unix.
 Phase 1, plus the parts of phase 2 that a program without `fork` needs, is
 implemented. **Lua 5.4.7, cloned from github.com/lua/lua and compiled without
 changes, runs on NodeOS**, both from a script on the disk and as an interactive
-REPL at the console. `make test-lua` builds it and checks it in QEMU.
+REPL at the console. So do pthreads, and **Rust programs using the standard
+library** (threads, `sync`, `time`, `fs`, `process`), built with
+`scripts/lx-cargo` (§5.1). `make test-lua` builds and checks all of them in
+QEMU.
 
 | Piece | Where | State |
 | --- | --- | --- |
 | K1: per-thread `FS_BASE`, `thread_set_fs_base` (syscall 32) | `kernel/src/task/thread.rs`, `sched/mod.rs`, `syscall/mod.rs` | done |
 | musl 1.2.6 with the seven-file overlay, pinned by hash | `user/lx/musl/`, `scripts/build-musl.sh` | done: 0 raw `syscall`s in `libc.a` (upstream has 512) |
-| liblx: startup, ~80 Linux syscalls | `user/lx/src/` | done for single-threaded programs |
+| liblx: startup, ~85 Linux syscalls | `user/lx/src/` | done |
 | Compiler driver and link layout | `scripts/lx-cc`, `user/lx/lx.ld` | done |
 | Raw-syscall check on every linked program | `scripts/build-lx-apps.sh` | done |
 | Shell: a program runs in the foreground, so it owns the console until it exits | `user/shell/src/main.rs` | done (in the shell itself) |
-| K2 futex, threads | | not started: `clone` returns `ENOSYS` |
-| K3: a parent reads a child's exit code (`HandleInfo::exit_code`) | `kernel/src/syscall/mod.rs` | done; `process_kill` not started |
+| K2: `futex_wait`/`futex_wake` (syscalls 33, 34); threads | `kernel/src/sync/futex.rs`, `user/lx/src/thread.rs` | done: `pthread_create`, mutexes, condition variables, `pthread_join`, detached threads |
+| K3: a parent reads a child's exit code (`HandleInfo::exit_code`); `process_kill` (syscall 37) | `kernel/src/syscall/mod.rs` | done: `kill(child, sig)` ends it as killed by `sig` |
 | Spawn: `posix_spawn` (`clone(CLONE_VM\|CLONE_VFORK)`), `execve`, `wait4`, in-process pipes | `user/lx/src/spawn.rs` | done: GCC's driver runs `cc1`, `as`, `collect2` and `ld` (`docs/GCC.md`) |
-| K4-K7: copying `fork`, signals | | not started |
-| K8: wall clock and entropy | | not started: realtime starts at the epoch at boot, `getrandom` is xorshift |
+| A child's standard streams as pipes, files or `/dev/null` in the parent | `user/lx/src/relay.rs` | done: the parent serves the child's console channel (§4.3) |
+| K5: `memory_unmap_range`, `memory_protect_range` (syscalls 35, 36) | `kernel/src/mm/space.rs`, `user/lx/src/mm.rs` | done: page-granular `munmap`, `mprotect` widening up to the handle's rights |
+| K7: upcalls (`upcall_register`, `upcall_return`, `thread_interrupt`, `process_interrupt`, `thread_set_altstack`, syscalls 40-44); user code preempted by the timer | `kernel/src/task/upcall.rs`, `arch/x86_64/trap.rs` | done |
+| Signals: `sigaction`, masks, `sigsuspend`, `sigaltstack`, faults as `SIGSEGV`/`SIGFPE`/..., `kill` and `tkill`, Ctrl+C as `SIGINT` | `user/lx/src/signal.rs`, `user/console/`, `user/shell/` | done |
+| K9: raw syscalls from foreign binaries (`process_set_native_range`, `thread_get_fs_base`, syscalls 45-46; `UPCALL_SYSCALL`) and the `linux` loader | `kernel/src/syscall/mod.rs`, `user/lx/src/linux.rs`, `user/lx/linux/linux.c` | done: unmodified static and dynamic glibc programs, C++ and Debian's `ls`/`sort`/`sha256sum` run, with a Linux root at `/system/linux` (`make test-linux`) |
+| K4, K6: copying `fork` | | not started |
+| K8: `clock_realtime` (CMOS RTC at boot), `entropy` (ChaCha20 seeded from RDSEED/RDRAND and TSC jitter) (syscalls 38, 39) | `kernel/src/time.rs`, `kernel/src/entropy.rs` | done |
 | Sockets: AF_INET TCP/UDP through the network service (`docs/NET.md`) | `user/lx/src/net.rs`, `user/net/` | done: curl 8.11 over HTTP |
 | Raw-mode terminal input and line-editor escape sequences | `user/lx/src/fs.rs`, `user/libdraw/src/text.rs` | done: kirc 1.2.2 talks IRC over the network |
 
@@ -35,11 +43,13 @@ What liblx answers today: `read`, `write`, `readv`, `writev`, `pread64` and
 `chdir`, `mkdir`, `unlink`, `rmdir` and `rename` (atomic on NodeFS, by copying on FAT);
 `fsync`, `fdatasync` and `sync` (an `FS_SYNC` commit);
 `dup`, `dup2`, `dup3`, `fcntl`, `ioctl` (`TCGETS`, `TCSETS*`, `TIOCGWINSZ`,
-`FIONBIO`) and `poll`/`ppoll` (over files, the console and sockets);
+`FIONBIO`), `pipe2` and `poll`/`ppoll` (over files, the console, pipes and
+sockets); `/dev/null`;
 `socket`, `connect`, `bind`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`,
 `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt`;
-`mmap` and `munmap`; `arch_prctl`, `set_tid_address`, the clocks,
-`nanosleep`, `uname`, `getrandom`, `exit` and `exit_group`; and stubs
+`mmap`, `munmap` and `mprotect`; `clone` for threads, `futex`, `gettid`,
+`arch_prctl`, `set_tid_address`, the clocks, `nanosleep`, `uname`,
+`getrandom`, `kill` (of a child), `exit` and `exit_group`; and stubs
 that tell the truth for identity, signal masks and `brk`. Anything else
 returns `ENOSYS` and is logged once as `lx: unimplemented Linux syscall N`,
 so the kernel log of a program that fails is the to-do list for porting it.
@@ -164,11 +174,11 @@ NodeOS for something different:
 
 | Group | Calls | Can liblx do it alone? |
 | --- | --- | --- |
-| Memory | `mmap munmap mprotect brk` | mostly; see K5 |
+| Memory | `mmap munmap mprotect brk` | yes, with K5 |
 | Files and stdio | `open read write writev close stat lstat fstat lseek getdents64 fcntl dup2 pipe mkdir rmdir rename unlink sendfile ioctl umask getcwd` | yes, over channels; filesystem protocol gaps below |
-| Threads | `clone futex set_tid_address arch_prctl exit` | **no**: needs TLS and futex in the kernel (K1, K2) |
+| Threads | `clone futex set_tid_address arch_prctl exit` | yes, with TLS and futex in the kernel (K1, K2) |
 | Processes | `fork execve wait4 exit_group getpid getppid kill` | partly; `fork` needs K6 |
-| Signals | `rt_sigaction rt_sigprocmask rt_sigreturn rt_sigsuspend` | cooperative delivery yes; asynchronous delivery needs K7 |
+| Signals | `rt_sigaction rt_sigprocmask rt_sigreturn rt_sigsuspend` | yes, with K7 |
 | Identity | `getuid getgid setuid setgid uname` | yes, as constants |
 
 The rest of this document works through those groups in that order. It is also
@@ -199,19 +209,22 @@ FSGSBASE route is faster but exposes `wrgsbase` as well, and the entry stub's
 `swapgs` must then never trust a user-controlled `GS_BASE`. The current stub
 already loads its own value, but this needs an audit before turning it on.
 
-**K2. Futex (phase 1).** `futex_wait(addr, expected, deadline)` and
+**K2. Futex (phase 1). Done.** `futex_wait(addr, expected, deadline)` and
 `futex_wake(addr, count)`. The census pthread test makes 17,000 futex calls, so
 emulating it with `yield` is not an option. Key the wait queue by
 `(VMO koid, offset)` rather than by virtual address, so that a futex in a
 shared memory object works across processes; Zircon keys it the same way.
-`wait` with a deadline currently polls (ARCHITECTURE.md §9). A futex that
-sleeps properly is a good excuse to make `Timer` a real object.
+A waiter parks before it reads the word, so a wake between the two is never
+lost, and a deadline puts it on the clock's sleeper list (`time.rs`), so a
+timed wait sleeps rather than polls. liblx's `nanosleep` is a futex wait with
+a deadline that nobody wakes.
 
 **K3. Process lifecycle (phase 3).** The kernel records `exit_code` in
 `task/process.rs`. A parent now reads it after `PROCESS_TERMINATED` through
-`capability_query`, whose `HandleInfo` has an `exit_code` field. Still to add:
-`process_kill(handle)`, which needs `MANAGE_PROCESS` and is what `SIGKILL`
-becomes. There is currently no way to end another process at all.
+`capability_query`, whose `HandleInfo` has an `exit_code` field.
+`process_kill(handle, code)` (done) needs `MANAGE_PROCESS` and is what
+`SIGKILL` becomes: liblx ends a child with code `-signal`, which `wait4`
+reports as killed by that signal.
 
 **K4. A child's address space (phase 3).** Only the boot launcher can install
 an `AddressSpace` handle (`launch.rs:401`). A userspace ELF loader and a
@@ -221,7 +234,10 @@ userspace `fork` both need to map memory into a child they just created. Have
 `MANAGE_PROCESS` on a child can already load arbitrary code into it.
 
 **K5. Range unmap and protect, widening up to the handle's rights (phase 1
-workaround, phase 2 fix).** `AddressSpace::unmap(base)` removes a whole region
+workaround, phase 2 fix). Done** as `memory_unmap_range` and
+`memory_protect_range`: each region records the rights of the handle it was
+mapped through, splits at range edges, and `PROT_NONE` drops the page-table
+entries while the object keeps the pages. `AddressSpace::unmap(base)` removes a whole region
 by its base address, and `protect` only narrows. Linux programs `munmap` the
 middle of a mapping, and they `mprotect` a `PROT_NONE` reservation up to
 `PROT_READ|PROT_WRITE` (thread stacks with guard pages, allocators that
@@ -240,7 +256,16 @@ handler already does copy-on-write, so this is mostly bookkeeping. This one
 primitive is what lets `fork` be implemented in userspace (§4.3) and keeps
 "processes are built, not cloned" true at the kernel level.
 
-**K7. Interrupting a thread (phase 5).** `thread_interrupt(thread, upcall_pc)`
+**K7. Interrupting a thread (phase 5). Done** as upcalls (`task/upcall.rs`):
+a process registers one entry with `upcall_register`; `thread_interrupt` and
+`process_interrupt` raise interrupt bits on a thread; on its next return to
+user mode the kernel writes an `UpcallFrame` (every general register) on its
+stack or its `thread_set_altstack` stack and resumes it at the entry, and
+`upcall_return` puts the registers back. A process with no entry is ended by
+an interrupt, with the lowest bit as the signal. For a thread in a compute
+loop to reach "its next return to user mode", the timer interrupt now
+preempts user code; before, the kernel rescheduled only on syscall exit. The
+original plan, for reference: `thread_interrupt(thread, upcall_pc)`
 saves the target's user register state where its own runtime can find it and
 resumes it at `upcall_pc`. If the thread is blocked, its syscall returns
 `Interrupted` first. This is the only way to deliver a signal to a thread that
@@ -248,7 +273,10 @@ is in a compute loop. The same path can deliver synchronous faults (`SIGSEGV`,
 `SIGFPE`) by reflecting them from the existing user fault hook in
 `exception.rs` to the faulting thread instead of to a supervisor.
 
-**K8. Wall-clock time and entropy (phase 1).** `FsStat` timestamps are
+**K8. Wall-clock time and entropy (phase 1). Done:** `clock_realtime` and
+`entropy`. Without `RDRAND` (QEMU's default `qemu64` CPU has none) the seed is
+TSC jitter, which is unpredictable to other processes but not a claim of
+cryptographic strength. `FsStat` timestamps are
 "nanoseconds since boot", `clock` is monotonic only, and there is no RNG. musl
 needs `CLOCK_REALTIME` and fills `AT_RANDOM` (the stack protector canary and
 malloc's secrets come from it). Read the CMOS RTC once at boot, publish the
@@ -303,8 +331,9 @@ header. liblx reads `__ehdr_start` and points `AT_PHDR` at
   heap window. liblx records `(base, len, vmo handle, prot)` in a region table.
 * `mmap` of a file becomes `FS_GET_VMO`, mapped copy-on-write for
   `MAP_PRIVATE` and directly for `MAP_SHARED`.
-* `munmap` and `mprotect` use the region table, splitting by unmap and remap
-  until K5 lands.
+* `munmap` and `mprotect` are `memory_unmap_range` and `memory_protect_range`
+  (K5); the kernel's regions are the only table. W^X is liblx's one policy
+  on top: no page is writable and executable at once.
 * `brk` returns the current break and refuses to grow it. musl's malloc then
   falls back to `mmap`, which it was designed to do.
 * `MAP_FIXED` becomes a `memory_map` with a hint. The address-space windows
@@ -399,6 +428,17 @@ memory. liblx implements that pattern as **spawn-on-exec**:
    pid. `_exit` in child mode makes the "child" exit immediately with that
    status.
 
+**Standard streams.** A NodeOS program's stdin, stdout and stderr are one
+console channel, not descriptors. When the pending child's descriptors 0 to 2
+are all the console, it gets the real console. Otherwise it gets a channel
+whose other end the parent serves (`user/lx/src/relay.rs`), as the shell does
+for `program > file`: `CONSOLE_WRITE_TEXT` goes where descriptor 1 points (a
+pipe, a file, `/dev/null`), `CONSOLE_WRITE_ERROR` where descriptor 2 points,
+and `CONSOLE_READ_LINE` is answered from descriptor 0. No thread serves it:
+the parent answers whenever it reads that pipe, polls, writes or closes the
+pipe its child reads, or waits in `wait4`. A child writing faster than its
+parent reads simply waits, which is a pipe's backpressure.
+
 This is valid `vfork` semantics: the child borrows the parent's memory until
 `execve`. It is also the whole design of busybox's NOMMU build, which uses
 `vfork` exclusively. So the first shell to target is **busybox with
@@ -442,14 +482,14 @@ With K1 and K2:
   with an entry trampoline that sets `FS_BASE`, writes the tid to
   `CLONE_PARENT_SETTID`, and calls the child function on the new stack.
   liblx's version of `clone.s` is a small rewrite of musl's.
-* `set_tid_address` and `CLONE_CHILD_CLEARTID` are recorded in liblx. Linux
-  clears the tid word and wakes it from the kernel when a thread exits.
-  liblx's `exit` does the same in userspace before calling `thread_exit`.
-  `pthread_join` depends on this.
-* `__unmapself` (a detached thread freeing its own stack) stays the two-instruction
-  routine musl already has, using NodeOS syscalls: `memory_unmap` and then
-  `thread_exit`, with the arguments in registers so that no stack is touched
-  once it is gone. liblx drops the region from its table first.
+* `set_tid_address` and `CLONE_CHILD_CLEARTID` are recorded in liblx, keyed
+  by the thread pointer at `%fs:0`. Linux clears the tid word and wakes it
+  from the kernel when a thread exits; musl points it at the thread-list
+  lock, which the exiting thread holds into `SYS_exit`. liblx's `exit` does
+  the clear, the `futex_wake` and the `thread_exit` in assembly that uses
+  only registers, so whoever is woken may free the stack at once.
+* `__unmapself` (a detached thread freeing its own stack) goes down the same
+  register-only path with a `memory_unmap_range` in front.
 * `futex` maps directly onto K2. Only `FUTEX_WAIT`, `FUTEX_WAKE` and their
   `_PRIVATE` variants are needed. `FUTEX_REQUEUE` can be emulated as a wake of
   all waiters, which is correct but has a thundering-herd cost.
@@ -460,7 +500,27 @@ With K1 and K2:
 
 Delivery comes in two strengths.
 
-**Cooperative (phase 3).** Each process has a signal channel (from `proc`, or
+**As built** (`user/lx/src/signal.rs`): asynchronous delivery through K7's
+upcalls, so the channel-based cooperative design below was not needed. Bit
+`n` of the kernel's interrupt bits is signal `n`. A signal raised on the
+thread itself (`raise`, `kill(getpid())`) needs no kernel at all. Handlers run
+only where the interrupted code holds no liblx lock: in the upcall when the
+thread was in program code, and otherwise on the way out of `__lx_syscall`,
+which the interrupt reaches promptly because the kernel ends the blocking
+call it was in with `Interrupted` (`EINTR`, restarted under `SA_RESTART`).
+Faults arrive as upcalls too and become `SIGSEGV`, `SIGFPE`, `SIGILL`,
+`SIGBUS` or `SIGTRAP` with `si_addr`, and handlers see and may change the
+interrupted registers through `ucontext_t` (`gregs`). The upcall entry saves
+and restores x87/SSE state itself. Ctrl+C: the console, when nobody is
+reading raw keys, abandons any line being read and raises
+`CONSOLE_INTERRUPT_SIGNAL` on the shell's end of its channel; the shell,
+waiting for its foreground program, sends it `SIGINT` with
+`process_interrupt`. Not done: `alarm`/`setitimer`, `sigqueue` payloads,
+process groups (Ctrl+C reaches the shell's direct child only), and
+`SA_ONSTACK` per signal: every upcall uses the alternate stack once a thread
+has one.
+
+**Cooperative (phase 3, superseded).** Each process has a signal channel (from `proc`, or
 from the parent before `proc` exists). Every blocking call in liblx (`read`
 on a tty or pipe, `wait4`, `poll`, `nanosleep`, `futex`) waits on its own
 handle *and* the signal channel. When a signal arrives, liblx runs the handler
@@ -538,16 +598,49 @@ scripts/lx-cc       host gcc, -nostdinc against the sysroot, -fno-pie;
   A Linux syscall number reaching the NodeOS kernel directly means the wrong
   call with the wrong arguments (Linux 1 is `write`, NodeOS 1 is
   `process_create`), and nothing stops it at runtime until K9 exists.
-* **Rust is included.** Rust's `x86_64-unknown-linux-musl` target links
-  `std` against a musl `libc.a`. Point it at this sysroot (`-C linker=nodeos-cc
-  -C link-self-contained=no`) and ordinary Rust programs that use
-  `std`, such as ripgrep or fd, build for NodeOS with no NodeOS-specific code.
+* **Rust is included** (§5.1).
 
-`make test-lua` follows the existing `test-cc` pattern. It boots, runs a C
-test program and Lua (a script, then an interactive session typed through
-QEMU's monitor), and compares their output on the serial log, where liblx
-mirrors everything written to stdout and stderr as `lx: | <line>`. It also
-saves a screenshot to `build/lua-test.ppm`.
+`make test-lua` follows the existing `test-cc` pattern. It boots, runs the C
+test programs (`hello`, `spawn`, `threads`), Lua (a script, then an
+interactive session typed through QEMU's monitor) and the Rust `stdtest`, and
+compares their output on the serial log, where liblx mirrors everything
+written to stdout and stderr as `lx: | <line>`. It also saves a screenshot to
+`build/lua-test.ppm`.
+
+### 5.1 Rust
+
+Rust's `x86_64-unknown-linux-musl` target links `std` against a musl
+`libc.a`, so a Rust program needs no NodeOS-specific code: `std` makes the
+Linux system calls it would make on Linux, through musl, and liblx answers
+them. `scripts/lx-cargo` is `cargo` for that target with the link pointed at
+NodeOS's musl and liblx instead of the copy Rust ships:
+
+```sh
+rustup target add x86_64-unknown-linux-musl     # once
+make lx                                         # the sysroot and liblx
+scripts/lx-cargo build --release --manifest-path path/to/Cargo.toml
+tools/target/release/nxfpack target/x86_64-unknown-linux-musl/release/prog \
+    -o prog.nxf --name prog --cap PROCESS --cap LOAD --cap CHANNEL --cap MEMORY \
+    --cap CLOCK --cap FILE_READ --cap FILE_WRITE --cap FILE_CREATE \
+    --stack 1M --heap 2M --max-memory 256M
+```
+
+It passes `-C linker=scripts/lx-cc -C link-self-contained=no -C
+relocation-model=static -C target-feature=+crt-static`, plus a directory
+holding only Rust's own `libunwind.a` for std's `-lunwind`: the host's
+libunwind wants liblzma, and the rest of Rust's self-contained directory
+holds its musl `libc.a`, which must never be linked. Set `panic = "abort"`:
+`lx.ld` discards `.eh_frame`, so there is nothing to unwind with.
+
+`user/lx/rust/stdtest` is the test program `make lx-apps` builds this way
+when the target is installed. What works: threads, `Mutex`, `Condvar` (with
+timeouts), `mpsc`, `Barrier`, scoped threads, `thread::sleep`, `Instant` and
+`SystemTime` (the RTC), `HashMap`'s random keys, `std::fs`, and
+`std::process::Command` with inherited, piped or null standard streams,
+`wait`, `kill` and `output`, and the stack-overflow report: a thread that
+overruns its guard page prints "has overflowed its stack" and aborts, as on
+Linux. What does not: anything that needs a copying `fork` (std uses
+`posix_spawn` instead whenever it can).
 
 ---
 
@@ -586,6 +679,10 @@ instruction is, never by the number in `rax`.
 ---
 
 ## 7. Phases
+
+[HOI4.md](HOI4.md) turns phases 6 and 7 toward one concrete target, the
+unmodified glibc build of Hearts of Iron IV, and adds what that needs beyond
+this table (SMP, large memory, Wayland, OpenGL, sound).
 
 Each phase ends with a test in the style of the existing `make test-*`
 targets.
@@ -637,9 +734,6 @@ only liblx and the `net` service (`docs/NET.md`). `make test-net` and
   non-async-signal-safe functions before `execve` is already undefined
   behaviour on Linux, but it often works there. Before phase 4, such programs
   will fail on NodeOS.
-* **Cooperative signals do not preempt.** A program in a tight loop does not
-  see Ctrl+C until phase 5. `SIGKILL` still works, because it is a kernel
-  operation.
 * **Syscall numbers collide.** A single stray `syscall` instruction from musl
   makes an arbitrary NodeOS call. The build check in §5 is not optional.
 * **Every request is a message round trip.** A `read` costs an IPC round trip

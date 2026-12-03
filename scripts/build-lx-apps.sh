@@ -4,7 +4,12 @@
 #
 #   hello.nxf   user/lx/tests/hello.c: stdio, malloc, floats, errno
 #   spawn.nxf   user/lx/tests/spawn.c: posix_spawn, waitpid, pipes
+#   threads.nxf user/lx/tests/threads.c: pthreads, futexes, mmap/mprotect
+#   signals.nxf user/lx/tests/signals.c: handlers, masks, faults, kill
+#   linux.nxf   user/lx/linux/linux.c: the loader for unmodified Linux ELFs
 #   lua.nxf     Lua 5.4.7, cloned from github.com/lua/lua and built unmodified
+#   stdtest.nxf user/lx/rust/stdtest: Rust's std (with scripts/lx-cargo), if
+#               the x86_64-unknown-linux-musl Rust target is installed
 #
 #   scripts/build-lx-apps.sh <nxfpack>
 #
@@ -28,7 +33,7 @@ mkdir -p "$out" "$cache"
 check_no_raw_syscalls() {
     offenders=$(objdump -d "$1" |
         awk '/^[0-9a-f]+ <.*>:$/ { fn = $2 } /\tsyscall *$/ { print fn }' |
-        sort -u | grep -vE '^<(_R|__libnode_start>|__libnode_main>|__lx_syscall>)' || true)
+        sort -u | grep -vE '^<(_R|__libnode_start>|__libnode_main>|__lx_syscall>|__lx_thread_entry>|__lx_final_exit>|__lx_unmapself>|__lx_upcall>|__lx_clone_child>|__lx_enter_linux>)' || true)
     if [ -n "$offenders" ]; then
         echo "build-lx-apps: $1 issues raw syscalls outside libnode/liblx:" >&2
         echo "$offenders" >&2
@@ -49,6 +54,18 @@ pack hello
 "$cc" -O2 -Wall -o "$out/spawn" "$root/user/lx/tests/spawn.c"
 pack spawn
 
+"$cc" -O2 -Wall -o "$out/threads" "$root/user/lx/tests/threads.c"
+pack threads
+
+"$cc" -O2 -Wall -o "$out/signals" "$root/user/lx/tests/signals.c"
+pack signals
+
+# Linked at 1 GiB, so that the Linux binaries it loads can have 0x400000.
+# Not higher: musl's libc.a is not position-independent, so everything
+# linked with it has to sit below 2 GiB.
+"$cc" -O2 -Wall -Wl,--defsym=LX_PROGRAM_BASE=0x40000000 -o "$out/linux" "$root/user/lx/linux/linux.c"
+pack linux
+
 if [ ! -f "$lua_src/onelua.c" ]; then
     rm -rf "$lua_src"
     git -c advice.detachedHead=false clone -q --depth 1 --branch "$lua_tag" \
@@ -58,3 +75,13 @@ fi
 # turns on the POSIX bits (isatty, mkstemp, popen) a Linux build would use.
 "$cc" -O2 -std=gnu99 -DLUA_USE_POSIX -w -o "$out/lua" "$lua_src/onelua.c" -lm
 pack lua
+
+# Rust's standard library, through liblx like any C program.
+if [ -d "$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-musl" ]; then
+    CARGO_TARGET_DIR=$root/build/lx/rust-target "$root/scripts/lx-cargo" build --release -q \
+        --manifest-path "$root/user/lx/rust/stdtest/Cargo.toml"
+    cp "$root/build/lx/rust-target/x86_64-unknown-linux-musl/release/stdtest" "$out/stdtest"
+    pack stdtest
+else
+    echo "build-lx-apps: skipping stdtest; run 'rustup target add x86_64-unknown-linux-musl' to build it" >&2
+fi

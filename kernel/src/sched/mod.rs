@@ -27,7 +27,7 @@ pub mod runqueue;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::x86_64::percpu::{self, MAX_CPUS};
 use crate::arch::x86_64::trap::TrapFrame;
@@ -52,6 +52,14 @@ struct CpuScheduler {
     reaper: IrqSpinLock<Vec<Arc<Thread>>>,
     /// Timestamp of the last scheduling decision, for CPU accounting.
     last_switch_ns: IrqSpinLock<u64>,
+    /// The thread this CPU last switched away from, until the switch is
+    /// complete and its `on_cpu` can be cleared ([`finish_switch`]).
+    prev: IrqSpinLock<Option<Arc<Thread>>>,
+    /// Whether this CPU runs the scheduler, so threads may be queued here.
+    online: AtomicBool,
+    /// Whether this CPU is running a thread other than its idle thread:
+    /// placement counts it with the queue.
+    busy: AtomicBool,
 }
 
 impl CpuScheduler {
@@ -62,6 +70,9 @@ impl CpuScheduler {
             idle: IrqSpinLock::new(None),
             reaper: IrqSpinLock::new(Vec::new()),
             last_switch_ns: IrqSpinLock::new(0),
+            prev: IrqSpinLock::new(None),
+            online: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
         }
     }
 }
@@ -124,10 +135,78 @@ pub unsafe fn init_boot_cpu() {
     *scheduler(cpu).current.lock() = Some(idle);
     *scheduler(cpu).last_switch_ns.lock() = time::now_ns();
 
+    scheduler(cpu).online.store(true, Ordering::Release);
+
     // SAFETY: the timer vector already has a handler; this only adds the
     // scheduler's hook to it.
     unsafe { interrupt::set_tick_handler(tick) };
     ENABLED.store(true, Ordering::Release);
+}
+
+/// Start the scheduler on an application processor: the calling context
+/// (its start-up stack) becomes the CPU's idle thread.
+///
+/// # Safety
+/// Once per AP, with interrupts disabled, after its per-CPU state, IDT and
+/// local APIC are up.
+pub unsafe fn init_secondary_cpu() {
+    let cpu = this_cpu();
+    // SAFETY: the start-up stack becomes the idle thread's; nothing else runs
+    // on this CPU yet.
+    let idle = unsafe { Thread::adopt_current(kernel_process(), "idle", SchedParams::idle()) };
+    idle.set_last_cpu(cpu as u32);
+    *scheduler(cpu).idle.lock() = Some(idle.clone());
+    *scheduler(cpu).current.lock() = Some(idle);
+    *scheduler(cpu).last_switch_ns.lock() = time::now_ns();
+    scheduler(cpu).online.store(true, Ordering::Release);
+}
+
+/// Whether `cpu` runs the scheduler.
+pub fn cpu_online(cpu: usize) -> bool {
+    cpu < MAX_CPUS && scheduler(cpu).online.load(Ordering::Acquire)
+}
+
+/// Number of CPUs running the scheduler.
+pub fn online_cpus() -> usize {
+    (0..MAX_CPUS).filter(|cpu| scheduler(*cpu).online.load(Ordering::Acquire)).count()
+}
+
+/// Called first thing by whatever runs after a context switch: the thread
+/// switched away from is no longer on this CPU's stack.
+pub fn finish_switch() {
+    if let Some(prev) = scheduler(this_cpu()).prev.lock().take() {
+        prev.set_on_cpu(false);
+    }
+}
+
+/// Make sure `thread` (which must not be the caller) is not executing on any
+/// CPU: ask its CPU to reschedule, and wait until it has switched away. Used
+/// before a killed thread's process frees memory it might still be using.
+pub fn wait_off_cpu(thread: &Arc<Thread>) {
+    if current_thread().is_some_and(|current| Arc::ptr_eq(&current, thread)) {
+        return;
+    }
+    let mut asked = false;
+    while thread.on_cpu() {
+        if !asked {
+            let cpu = thread.last_cpu() as usize;
+            if cpu != this_cpu() {
+                if let Some(block) = percpu::by_id(cpu) {
+                    // SAFETY: every online CPU has the reschedule vector.
+                    unsafe { crate::arch::x86_64::apic::send_reschedule(block.lapic_id.load(Ordering::Relaxed)) };
+                }
+            }
+            asked = true;
+        }
+        crate::arch::x86_64::smp::service_flush();
+        core::hint::spin_loop();
+    }
+}
+
+/// Whether the calling CPU's current thread has been killed: it must not
+/// return to user mode, and leaves through the scheduler instead.
+pub fn current_is_dead() -> bool {
+    scheduler(this_cpu()).current.lock().as_ref().is_some_and(|t| t.state() == ThreadState::Dead)
 }
 
 /// Spawn a kernel thread.
@@ -144,17 +223,31 @@ pub fn enqueue(thread: &Arc<Thread>) {
     // Placement policy: keep a thread on the CPU it last ran on when affinity
     // allows, otherwise pick the shortest queue it is permitted to use.
     let preferred = thread.last_cpu();
-    let online = percpu::online_cpus();
-    let cpu = if preferred != u32::MAX && (preferred as usize) < online && params.may_run_on(preferred) {
+    let usable = |c: usize| scheduler(c).online.load(Ordering::Acquire) && params.may_run_on(c as u32);
+    // The CPU it last ran on, if that CPU is not busier than the idlest one
+    // by more than a thread: cache warmth is worth a little waiting, not a
+    // whole queue.
+    // One queue lock at a time: holding two (or the same one twice, when
+    // they are the same CPU's) would deadlock.
+    // Load: the threads waiting, and the one running if there is one. A CPU
+    // busy with an empty queue is not as free as an idle one.
+    let length = |c: usize| scheduler(c).queue.lock().len() + scheduler(c).busy.load(Ordering::Acquire) as usize;
+    let idlest = (0..MAX_CPUS).filter(|c| usable(*c)).min_by_key(|c| length(*c)).unwrap_or(0);
+    let idlest_len = length(idlest);
+    let cpu = if preferred != u32::MAX && usable(preferred as usize) && length(preferred as usize) <= idlest_len {
         preferred as usize
     } else {
-        (0..online)
-            .filter(|c| params.may_run_on(*c as u32))
-            .min_by_key(|c| scheduler(*c).queue.lock().len())
-            .unwrap_or(0)
+        idlest
     };
     thread.set_state(ThreadState::Ready);
     scheduler(cpu).queue.lock().enqueue(thread.clone());
+    // Another CPU may be halted in its idle loop: wake it to look.
+    if cpu != this_cpu() && percpu::is_ready() {
+        if let Some(block) = percpu::by_id(cpu) {
+            // SAFETY: every online CPU has the reschedule vector installed.
+            unsafe { crate::arch::x86_64::apic::send_reschedule(block.lapic_id.load(Ordering::Relaxed)) };
+        }
+    }
 }
 
 /// Make a blocked thread runnable. Returns `true` if it was actually woken.
@@ -163,21 +256,51 @@ pub fn enqueue(thread: &Arc<Thread>) {
 /// between re-checking its condition and [`block_current`], and dropping the
 /// wakeup here would leave it asleep on a condition that is already true. The
 /// wakeup is recorded on the thread instead, and `block_current` consumes it.
+///
+/// Exactly one party queues a woken thread, or two CPUs could run it on one
+/// stack. A thread woken while it is still on its CPU (it marked itself
+/// blocked and is on its way into [`schedule`]) is queued here, by the waker,
+/// once that CPU has switched away; `schedule` sees it `Ready` and leaves it
+/// alone. The one exception is this CPU's own current thread, interrupted
+/// before it reached `schedule`: waiting for it would wait for ourselves, so
+/// its block is cancelled instead (`Running`), and `schedule` treats it as
+/// preempted.
 pub fn wake(thread: &Arc<Thread>) -> bool {
     match thread.state() {
-        ThreadState::Blocked => {
-            if thread.transition(ThreadState::Blocked, ThreadState::Ready) {
-                enqueue(thread);
-                true
-            } else {
-                false
-            }
-        }
+        ThreadState::Blocked => wake_blocked(thread),
         ThreadState::Dead => false,
         _ => {
+            // Still running: leave the wakeup where `block_current` looks
+            // for it. The thread may have blocked since the state was read,
+            // after it looked -- so look again, after publishing the flag.
+            // One of the two sides sees the other (both fence between their
+            // store and their load); a wakeup both act on costs one spurious
+            // pass through the caller's loop.
             thread.set_wake_pending();
-            false
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            thread.state() == ThreadState::Blocked && wake_blocked(thread)
         }
+    }
+}
+
+/// Make a thread seen `Blocked` runnable, if it still is.
+fn wake_blocked(thread: &Arc<Thread>) -> bool {
+    let here = scheduler(this_cpu()).current.lock().as_ref().is_some_and(|t| Arc::ptr_eq(t, thread));
+    if here {
+        return thread.transition(ThreadState::Blocked, ThreadState::Running);
+    }
+    if thread.transition(ThreadState::Blocked, ThreadState::Ready) {
+        // It may have blocked on another CPU that is still switching
+        // away from it: queueing it before that finishes could let a
+        // third CPU run it on the same stack.
+        while thread.on_cpu() {
+            crate::arch::x86_64::smp::service_flush();
+            core::hint::spin_loop();
+        }
+        enqueue(thread);
+        true
+    } else {
+        false
     }
 }
 
@@ -191,18 +314,22 @@ pub fn wake(thread: &Arc<Thread>) -> bool {
 /// that re-check their condition, so an early return costs one extra pass.
 pub fn block_current() {
     let Some(thread) = current_thread() else { return };
-    if thread.take_wake_pending() {
+    // Blocked first, then the check: see `wake`.
+    thread.set_state(ThreadState::Blocked);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    if thread.take_wake_pending() && thread.transition(ThreadState::Blocked, ThreadState::Running) {
         return;
     }
-    thread.set_state(ThreadState::Blocked);
+    // Either nothing woke it, or a waker has already moved it to `Ready`
+    // and is waiting for this CPU to leave it before queueing it.
     schedule();
 }
 
-/// Give up the CPU voluntarily.
+/// Give up the CPU voluntarily. The thread stays `Running`, which
+/// `schedule` reads as "put me back in the queue".
 pub fn yield_now() {
-    let Some(thread) = current_thread() else { return };
-    if thread.state() == ThreadState::Running {
-        thread.set_state(ThreadState::Ready);
+    if current_thread().is_none() {
+        return;
     }
     schedule();
 }
@@ -286,6 +413,22 @@ fn tick(_frame: &mut TrapFrame) {
     }
 }
 
+/// A thread for idle CPU `cpu` from the longest other queue: one that may
+/// run here and is not still on the CPU that queued it (a preempted thread
+/// is queued before its CPU has switched away from it).
+fn steal(cpu: usize) -> Option<Arc<Thread>> {
+    let victim = (0..MAX_CPUS)
+        .filter(|c| *c != cpu && scheduler(*c).online.load(Ordering::Acquire))
+        .max_by_key(|c| scheduler(*c).queue.lock().len())?;
+    let mut queue = scheduler(victim).queue.lock();
+    let thread = queue.dequeue()?;
+    if thread.on_cpu() || !thread.params().may_run_on(cpu as u32) {
+        queue.enqueue(thread);
+        return None;
+    }
+    Some(thread)
+}
+
 /// Run the scheduler: pick the next thread and switch to it.
 ///
 /// Safe to call from any kernel context that holds no locks.
@@ -306,10 +449,12 @@ pub fn schedule() {
     let next = {
         let mut queue = sched.queue.lock();
         // Put the outgoing thread back before choosing, so that a thread which
-        // is still the best candidate simply gets picked again.
+        // is still the best candidate simply gets picked again. Only a
+        // `Running` one: a `Ready` one blocked and was woken on another CPU,
+        // which queues it as soon as this switch is done (`wake`).
         if let Some(thread) = &current {
             match thread.state() {
-                ThreadState::Running | ThreadState::Ready => {
+                ThreadState::Running => {
                     let is_idle = sched
                         .idle
                         .lock()
@@ -329,6 +474,8 @@ pub fn schedule() {
         }
         queue.dequeue()
     };
+    // Nothing of our own: take work queued behind a busy CPU.
+    let next = next.or_else(|| steal(cpu));
 
     let next = match next {
         Some(thread) => thread,
@@ -359,7 +506,10 @@ pub fn schedule() {
     // function's locals belong to the *outgoing* thread and will not be seen
     // again until it is scheduled back in.
     next.set_state(ThreadState::Running);
+    next.set_on_cpu(true);
     next.set_last_cpu(cpu as u32);
+    let next_is_idle = sched.idle.lock().as_ref().is_some_and(|idle| Arc::ptr_eq(idle, &next));
+    sched.busy.store(!next_is_idle, Ordering::Release);
     let params = next.params();
     next.timeslice_ns.store(params.class.default_timeslice_ns(), Ordering::Relaxed);
 
@@ -390,6 +540,9 @@ pub fn schedule() {
     let next_rsp = next.saved_rsp();
     let outgoing = current.clone();
     *sched.current.lock() = Some(next);
+    // Whatever runs next on this CPU clears the outgoing thread's `on_cpu`
+    // once this switch has saved its registers.
+    *sched.prev.lock() = outgoing.clone();
 
     match outgoing {
         Some(thread) => {
@@ -400,6 +553,8 @@ pub fn schedule() {
             // saved-stack slot is free; `next_rsp` is a kernel stack carrying a
             // valid switch frame. No locks are held across the switch.
             unsafe { crate::task::context::switch_to(thread.saved_rsp_ptr(), next_rsp) };
+            // Back on this thread, possibly on a different CPU.
+            finish_switch();
         }
         None => {
             // First entry into the scheduler with no outgoing thread: switch
@@ -421,7 +576,7 @@ pub fn preempt_point() {
     if !is_enabled() || !percpu::is_ready() {
         return;
     }
-    if percpu::current().need_resched.load(Ordering::Relaxed) {
+    if percpu::current().need_resched.load(Ordering::Relaxed) || current_is_dead() {
         schedule();
     }
 }

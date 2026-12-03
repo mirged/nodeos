@@ -8,7 +8,8 @@ mod redirect;
 mod syntax;
 use alloc::{format, string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
-use libnode::abi::{proto, Signals};
+use libnode::abi::{proto, Signals, WaitItem};
+use libnode::process::Process;
 use libnode::sync::SpinLock;
 use libnode::{println, Channel, Env, Message};
 use syntax::{Connector, Piece, RedirectKind, Word};
@@ -411,7 +412,7 @@ fn run_pipeline_stage(
     ) {
         Ok((process, output)) => {
             println!("shell: foreground {path} (pipeline)");
-            let _ = process.handle().wait(Signals::PROCESS_TERMINATED, 0);
+            wait_foreground(&s.console, &process);
             match process.handle().query() {
                 Ok(info) => (info.exit_code as i32, output),
                 Err(_) => (1, output),
@@ -585,6 +586,7 @@ fn run_program(
     let environment: Vec<&str> = environment.iter().map(String::as_str).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let launched = if redirects.is_empty() {
+        clear_interrupt(&s.console);
         libnode::session::launch(
             &s.console,
             files,
@@ -597,7 +599,7 @@ fn run_program(
         )
             .map(|process| {
                 println!("shell: foreground {path}");
-                let _ = process.handle().wait(Signals::PROCESS_TERMINATED, 0);
+                wait_foreground(&s.console, &process);
                 process
             })
     } else {
@@ -848,7 +850,7 @@ fn show_error(console: &Channel, context: &str, error: libnode::Error) {
 fn help(console: &Channel, topic: &str) {
     let text=match topic{
         ""=>"\x1b[1mShell commands\x1b[0m\n\n\x1b[36mNavigate & read\x1b[0m\n  pwd, cd, ls       Find your way around\n  cat, more, grep   Read, page through and search files\n\n\x1b[36mWork with files\x1b[0m\n  write, append     Write text to disk\n  cp, mv, touch     Copy, move or create files\n  mkdir, rm, rmdir  Create folders or remove entries\n  head, tail, wc    Start, end and size of a file\n  find, stat, df    Search the tree; file and disk information\n\n\x1b[36mYour session\x1b[0m\n  history, clear    Recall commands or clear the screen\n  font large        Make text larger (small/normal/large)\n  source, run       Run a command file or an application\n  export, env, set  Variables passed to programs\n\n\x1b[2mTry: ls /system/commands   or   help cp\nMore help: keys, files, syntax, apps\x1b[0m\n",
-        "keys"=>"\x1b[1mKeyboard shortcuts\x1b[0m\n\n  Left / Right          Move the cursor\n  Ctrl+Left / Right     Move by word\n  Home / End            Start / end of line\n  Up / Down             Command history\n  Delete / Ctrl+D       Delete the next character\n  Ctrl+U / K / W        Erase left / right / previous word\n  Ctrl+C / L            Cancel the line / clear the screen\n  Tab                   Complete a command or path\n  Tab twice             Show matching completions\n  Shift+PgUp / PgDn     Browse scrollback\n  Meta+Q                Close a full-screen app\n  Meta / Scroll Lock    Switch full-screen sessions\n",
+        "keys"=>"\x1b[1mKeyboard shortcuts\x1b[0m\n\n  Left / Right          Move the cursor\n  Ctrl+Left / Right     Move by word\n  Home / End            Start / end of line\n  Up / Down             Command history\n  Delete / Ctrl+D       Delete the next character\n  Ctrl+U / K / W        Erase left / right / previous word\n  Ctrl+C / L            Cancel the line / clear the screen\n  Ctrl+C (program runs) Interrupt the program (SIGINT)\n  Tab                   Complete a command or path\n  Tab twice             Show matching completions\n  Shift+PgUp / PgDn     Browse scrollback\n  Meta+Q                Close a full-screen app\n  Meta / Scroll Lock    Switch full-screen sessions\n",
         "files"=>"\x1b[1mFiles\x1b[0m\n\n  ls [dir]                   List directory contents\n  more <file>                Read a page at a time (Space/Enter/q)\n  grep <text> <file>          Find matching lines\n  cp [-f] <source> <dest>     Copy; -f allows replacement\n  write <file> <text>        Replace file contents\n  append <file> <text>       Add text to a file\n  touch <file>               Create a file if missing\n  mkdir <dir> / rm <path>    Create a folder / remove an entry\n  stat <path> / df          Inspect a file / disk usage\n  ls -l [dir]                Exact sizes, one entry per line\n  mv [-f] <source> <dest>     Move a file (copy, then delete)\n  head/tail [-n N] <file>     First / last lines (10 by default)\n  wc <file>...               Lines, words and bytes\n  find [dir] [text]          Paths below dir whose name contains text\n  rmdir <dir> / rm -r <path> Remove an empty folder / a whole tree\n\nPaths can be relative. Use .. for the parent folder.\nNew FAT filenames use 8.3 names, such as NOTES.TXT.\n",
         "syntax"=>"\x1b[1mQuotes and command files\x1b[0m\n\nSingle/double quotes keep spaces in an argument.\nInside double quotes, \\n starts a new line and \\t adds a tab.\nSemicolons or newlines separate commands; # starts a comment.\nsource <file> reads UTF-8 commands (64 KiB, 8 nested files).\n\n\x1b[36mVariables\x1b[0m\n  NAME=value sets a variable; $NAME or ${NAME} uses it.\n  export NAME passes it to programs; NAME=value prog sets it for one.\n  $? is the last exit status; env and set list variables.\n\n        \x1b[36mChaining, pipes and redirection\x1b[0m\n  a && b runs b if a succeeded; a || b if it failed.\n  a | b passes a's output to b; pipelines support cat, grep, head, tail and wc.\n  cmd > file replaces file with the output, >> appends to it.\n  prog < file gives a program its input lines from file.\n\n\x1b[36mExamples\x1b[0m\n  write notes.txt \"one\\ntwo\\n\"\n  cp notes.txt backup.txt; grep two backup.txt\n  echo \"hello world\" | grep world | wc\n  cd /system/docs; more layout.md\n  ls -l /system/commands > list.txt && wc list.txt\n  cc examples/hello.c\n",
         "apps"=>"\x1b[1mApplications\x1b[0m\n\n  sysinfo             System report\n  tree                Directory tree\n  bench               Memory / scheduler benchmark\n  edit notes.txt      Text editor (Ctrl+S saves, Ctrl+Q exits)\n  cc examples/hello.c Compile and run C\n  doom                Play Doom, if an IWAD is installed\n  video [file...]     Video player for .BAP files (H for keys)\n\nPrograms run by name from PATH (/system/commands). The shell waits for them.\nYour files are in /home, where the shell starts; see /system/docs/layout.md.\nMeta+Q closes the foreground full-screen application.\n",
@@ -860,4 +862,36 @@ fn help(console: &Channel, topic: &str) {
         }
     };
     write_text(console, text);
+}
+
+/// SIGINT, as an interrupt bit: bit `n` is signal `n` for liblx.
+const SIGINT_BIT: u64 = 1 << 2;
+
+/// Forget a Ctrl+C pressed while no program was in the foreground.
+pub(crate) fn clear_interrupt(console: &Channel) {
+    let _ = console.handle().signal(0, proto::CONSOLE_INTERRUPT_SIGNAL, false);
+}
+
+/// If Ctrl+C was pressed, interrupt `process` with SIGINT. A NodeOS program
+/// with no signal handling ends; a Linux program runs its handler or ends.
+pub(crate) fn forward_interrupt(console: &Channel, process: &Process, observed: u32) {
+    if observed & proto::CONSOLE_INTERRUPT_SIGNAL != 0 {
+        clear_interrupt(console);
+        println!("shell: Ctrl+C: interrupting the foreground program");
+        let _ = process.interrupt(SIGINT_BIT);
+    }
+}
+
+/// Wait for a foreground program to end, passing Ctrl+C on to it.
+fn wait_foreground(console: &Channel, process: &Process) {
+    loop {
+        let mut items = [
+            WaitItem { handle: process.handle().raw(), wanted: Signals::PROCESS_TERMINATED.0, observed: 0, _reserved: 0 },
+            WaitItem { handle: console.handle().raw(), wanted: proto::CONSOLE_INTERRUPT_SIGNAL, observed: 0, _reserved: 0 },
+        ];
+        if libnode::wait(&mut items, 0).is_err() || items[0].observed & Signals::PROCESS_TERMINATED.0 != 0 {
+            return;
+        }
+        forward_interrupt(console, process, items[1].observed);
+    }
 }

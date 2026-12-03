@@ -5,6 +5,7 @@ pub mod namespace;
 pub mod process;
 pub mod stack;
 pub mod thread;
+pub mod upcall;
 
 pub use namespace::Namespace;
 pub use process::{Process, ProcessState};

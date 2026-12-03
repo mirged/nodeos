@@ -1,0 +1,16 @@
+# A Rust program using the full standard library, built for NodeOS with
+# scripts/lx-cargo: Rust's x86_64-unknown-linux-musl target, linked against
+# NodeOS's musl and liblx instead of Rust's own copy of musl.
+[package]
+name = "stdtest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Not a member of the userspace workspace in user/: that one builds no_std
+# NodeOS programs for a different target.
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2

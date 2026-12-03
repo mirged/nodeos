@@ -58,6 +58,7 @@ fn map_channel_error(error: ChannelError) -> Error {
         ChannelError::Empty => Error::ShouldWait,
         ChannelError::Full => Error::ShouldRetry,
         ChannelError::TimedOut => Error::TimedOut,
+        ChannelError::Interrupted => Error::Interrupted,
         ChannelError::Message(_) => Error::InvalidArgument,
     }
 }
@@ -98,6 +99,17 @@ pub unsafe extern "C" fn syscall_dispatch(frame: *mut TrapFrame) -> *mut TrapFra
     let number = frame.rax;
     let args = Args::from(frame);
 
+    // A `syscall` from outside the process's native range is not one of
+    // ours: it is a foreign binary's (a Linux program's), and its runtime
+    // answers it. `rip` is the instruction after the two-byte `syscall`.
+    if let Some(process) = sched::current_process() {
+        if !process.is_native(frame.rip.wrapping_sub(2)) {
+            crate::task::upcall::foreign_syscall(frame);
+            sched::preempt_point();
+            return frame as *mut TrapFrame;
+        }
+    }
+
     let result = match Syscall::from_u64(number) {
         Some(syscall) => dispatch(syscall, &args, frame),
         None => Err(Error::NoSyscall),
@@ -108,10 +120,12 @@ pub unsafe extern "C" fn syscall_dispatch(frame: *mut TrapFrame) -> *mut TrapFra
         Err(error) => error.to_raw() as u64,
     };
 
-    // The only place kernel code voluntarily gives up the CPU on the way back
-    // to userspace. Preemption requested by a timer interrupt is serviced here,
-    // on this thread's own kernel stack, where blocking is safe.
+    // Preemption requested by a timer interrupt is serviced here, on this
+    // thread's own kernel stack, where blocking is safe.
     sched::preempt_point();
+    // Interrupt bits raised while the thread was in the kernel (or by the
+    // syscall itself) divert it to its runtime on the way out.
+    crate::task::upcall::deliver_pending(frame);
 
     frame as *mut TrapFrame
 }
@@ -161,6 +175,66 @@ fn dispatch(syscall: Syscall, args: &Args, frame: &mut TrapFrame) -> Result<i64,
         Syscall::DevicePioRead => sys_device_pio_read(args),
         Syscall::DevicePioWrite => sys_device_pio_write(args),
         Syscall::DeviceDmaAlloc => sys_device_dma_alloc(args),
+
+        Syscall::FutexWait => crate::sync::futex::wait(args.a0, args.a1 as u32, args.a2),
+        Syscall::FutexWake => crate::sync::futex::wake(args.a0, args.a1 as u32),
+        Syscall::MemoryUnmapRange => sys_memory_unmap_range(args),
+        Syscall::MemoryProtectRange => sys_memory_protect_range(args),
+        Syscall::MemoryDiscard => {
+            let process = current()?;
+            let space = resolve_space(&process, args.a0)?;
+            space.discard_range(args.a1, args.a2).map_err(|_| Error::InvalidArgument)?;
+            Ok(0)
+        }
+        Syscall::ProcessKill => sys_process_kill(args),
+        Syscall::ClockRealtime => Ok(time::realtime_ns() as i64),
+        Syscall::Entropy => sys_entropy(args),
+
+        Syscall::UpcallRegister => {
+            if args.a0 >= crate::mm::layout::USER_END {
+                return Err(Error::InvalidArgument);
+            }
+            current()?.set_upcall_entry(args.a0);
+            Ok(0)
+        }
+        Syscall::UpcallReturn => crate::task::upcall::resume(frame, args.a0),
+        Syscall::ThreadInterrupt => sys_thread_interrupt(args),
+        Syscall::ProcessInterrupt => sys_process_interrupt(args),
+        Syscall::ProcessSetNativeRange => {
+            let (start, end) = (args.a0, args.a1);
+            if start >= end || end > crate::mm::layout::USER_END {
+                return Err(Error::InvalidArgument);
+            }
+            let process = current()?;
+            // The upcall entry must be inside, or its own `upcall_return`
+            // would be diverted back into it.
+            let entry = process.upcall_entry();
+            if entry == 0 || entry < start || entry >= end {
+                return Err(Error::BadState);
+            }
+            if !process.set_native_range(start, end) {
+                return Err(Error::BadState);
+            }
+            Ok(0)
+        }
+        Syscall::CpuCount => Ok(sched::online_cpus() as i64),
+        Syscall::MemoryQuery => sys_memory_query(args),
+        Syscall::MemoryStats => {
+            // How much memory the machine has is no secret: every program
+            // that sizes a cache asks.
+            let stats = crate::mm::phys::stats();
+            let pages = if args.a0 == 0 { stats.managed_pages } else { stats.free_pages };
+            Ok((pages * 4096) as i64)
+        }
+        Syscall::ThreadGetFsBase => Ok(sched::current_thread().ok_or(Error::BadState)?.fs_base() as i64),
+        Syscall::ThreadSetAltStack => {
+            let (base, size) = (args.a0, args.a1);
+            if size != 0 && base.checked_add(size).is_none_or(|end| end > crate::mm::layout::USER_END) {
+                return Err(Error::InvalidArgument);
+            }
+            sched::current_thread().ok_or(Error::BadState)?.set_altstack(base, size);
+            Ok(0)
+        }
     }
 }
 
@@ -338,13 +412,25 @@ fn sys_process_exit(args: &Args) -> Result<i64, Error> {
 }
 
 /// `thread_create(process, entry, stack, params_ptr) -> handle`
+///
+/// The invalid handle means the calling process, by the same convention as
+/// `memory_map`'s address space: a process can always add a thread to
+/// itself, and a C runtime's `pthread_create` has no handle to itself to
+/// name.
 fn sys_thread_create(args: &Args) -> Result<i64, Error> {
     let caller = current()?;
-    let handle = caller
-        .handles()
-        .get_checked(handle_of(args.a0), Rights::MANAGE_PROCESS)
-        .map_err(map_object_error)?;
-    let target = process_arc(handle.object())?;
+    let target = if args.a0 == 0 {
+        caller.clone()
+    } else {
+        let handle = caller
+            .handles()
+            .get_checked(handle_of(args.a0), Rights::MANAGE_PROCESS)
+            .map_err(map_object_error)?;
+        process_arc(handle.object())?
+    };
+    if target.is_dying() {
+        return Err(Error::BadState);
+    }
 
     let params = if args.a3 == 0 {
         ThreadParams::default()
@@ -378,6 +464,74 @@ fn sys_thread_create(args: &Args) -> Result<i64, Error> {
         .map_err(map_object_error)?;
     sched::enqueue(&thread);
     Ok(value.0 as i64)
+}
+
+/// `process_kill(process, code) -> status`
+///
+/// Ends another process as if it had called `process_exit(code)`: its
+/// threads stop wherever they are, its handles close and its memory is
+/// released. Needs `MANAGE_PROCESS` on the handle, the same right that lets
+/// the holder load code into the process in the first place, so it grants
+/// nothing new. A process ends itself with `process_exit`.
+fn sys_process_kill(args: &Args) -> Result<i64, Error> {
+    let caller = current()?;
+    let handle = caller
+        .handles()
+        .get_checked(handle_of(args.a0), Rights::MANAGE_PROCESS)
+        .map_err(map_object_error)?;
+    let target = process_arc(handle.object())?;
+    if Arc::ptr_eq(&target, &caller) {
+        return Err(Error::InvalidArgument);
+    }
+    if target.state() == crate::task::process::ProcessState::Building {
+        return Err(Error::BadState);
+    }
+    target.terminate(args.a1 as i64);
+    Ok(0)
+}
+
+/// `thread_interrupt(thread, bits) -> status`
+///
+/// The invalid handle means the calling thread. Needs `MANAGE_THREAD`.
+fn sys_thread_interrupt(args: &Args) -> Result<i64, Error> {
+    let caller = current()?;
+    let thread = if args.a0 == 0 {
+        sched::current_thread().ok_or(Error::BadState)?
+    } else {
+        let handle = caller
+            .handles()
+            .get_checked(handle_of(args.a0), Rights::MANAGE_THREAD)
+            .map_err(map_object_error)?;
+        thread_arc(handle.object())?
+    };
+    if thread.state() == crate::task::ThreadState::Dead {
+        return Err(Error::BadState);
+    }
+    let process = thread.process().ok_or(Error::BadState)?;
+    crate::task::upcall::interrupt_thread(&process, &thread, args.a1);
+    Ok(0)
+}
+
+/// `process_interrupt(process, bits) -> status`
+///
+/// The invalid handle means the calling process. Needs `MANAGE_PROCESS`:
+/// the right that can already end the process outright.
+fn sys_process_interrupt(args: &Args) -> Result<i64, Error> {
+    let caller = current()?;
+    let target = if args.a0 == 0 {
+        caller.clone()
+    } else {
+        let handle = caller
+            .handles()
+            .get_checked(handle_of(args.a0), Rights::MANAGE_PROCESS)
+            .map_err(map_object_error)?;
+        process_arc(handle.object())?
+    };
+    if target.is_dying() || target.state() == crate::task::process::ProcessState::Building {
+        return Err(Error::BadState);
+    }
+    crate::task::upcall::interrupt_process(&target, args.a1);
+    Ok(0)
 }
 
 /// `thread_exit(code)` -- does not return.
@@ -456,7 +610,13 @@ fn sys_memory_allocate(args: &Args) -> Result<i64, Error> {
     }
     let resizable = args.a1 & 1 != 0;
     let vmo = Vmo::new_anonymous(size, resizable).map_err(|_| Error::NoMemory)?;
-    let rights = vmo.default_rights();
+    let mut rights = vmo.default_rights();
+    // Memory a process can execute is code it can load, which is the LOAD
+    // capability class's authority: a loader for foreign binaries, a JIT.
+    // Without it, a process's own memory objects are data only.
+    if process.granted().contains(CapClass::Load) {
+        rights = rights.or(Rights::EXECUTE);
+    }
     let value = process.install_object(vmo, rights).map_err(map_object_error)?;
     Ok(value.0 as i64)
 }
@@ -521,7 +681,7 @@ fn sys_memory_map(args: &Args) -> Result<i64, Error> {
 
     let hint = if args.a5 == 0 { None } else { Some(args.a5) };
     let base = space
-        .map(vmo, args.a2, args.a3, flags, window, hint)
+        .map_with_rights(vmo, args.a2, args.a3, flags, window, hint, handle.rights())
         .map_err(|error| match error {
             crate::mm::space::SpaceError::Overlap => Error::AlreadyExists,
             crate::mm::space::SpaceError::NoSpace => Error::NoSpace,
@@ -552,6 +712,50 @@ fn sys_memory_unmap(args: &Args) -> Result<i64, Error> {
     let space = resolve_space(&process, args.a0)?;
     space.unmap(args.a1).map_err(|_| Error::NotFound)?;
     Ok(0)
+}
+
+/// `memory_unmap_range(space, address, len) -> status`
+fn sys_memory_unmap_range(args: &Args) -> Result<i64, Error> {
+    let process = current()?;
+    let space = resolve_space(&process, args.a0)?;
+    space.unmap_range(args.a1, args.a2).map_err(|_| Error::InvalidArgument)?;
+    Ok(0)
+}
+
+/// `memory_protect_range(space, address, len, flags) -> status`
+fn sys_memory_protect_range(args: &Args) -> Result<i64, Error> {
+    let process = current()?;
+    let space = resolve_space(&process, args.a0)?;
+    let flags = decode_map_flags(args.a3 as u32);
+    space.protect_range(args.a1, args.a2, flags).map_err(|error| match error {
+        crate::mm::space::SpaceError::PermissionEscalation => Error::WouldEscalate,
+        crate::mm::space::SpaceError::NotMapped => Error::NotFound,
+        _ => Error::InvalidArgument,
+    })?;
+    Ok(0)
+}
+
+/// `memory_query(space, address) -> flags`
+///
+/// The `MapFlags` bits of the region covering `address`, or `NotFound`.
+/// Reveals nothing the caller could not learn by touching the address.
+fn sys_memory_query(args: &Args) -> Result<i64, Error> {
+    let process = current()?;
+    let space = resolve_space(&process, args.a0)?;
+    space.region_at(args.a1).map(|region| region.flags.0 as i64).ok_or(Error::NotFound)
+}
+
+/// `entropy(buf_ptr, len) -> bytes`
+///
+/// Fills up to 256 bytes per call; callers wanting more loop, as they would
+/// with Linux's `getrandom`. No capability: random bytes give no authority
+/// over anything.
+fn sys_entropy(args: &Args) -> Result<i64, Error> {
+    let len = (args.a1 as usize).min(256);
+    let mut bytes = [0u8; 256];
+    crate::entropy::fill(&mut bytes[..len]);
+    uaccess::write_bytes(args.a0, &bytes[..len])?;
+    Ok(len as i64)
 }
 
 /// `memory_protect(space, address, flags) -> status`
@@ -1081,7 +1285,7 @@ fn sys_wait(args: &Args) -> Result<i64, Error> {
             .iter()
             .enumerate()
             .any(|(index, item)| objects[index].header().signals().get().0 & item.wanted != 0);
-        if !raised {
+        if !raised && !thread.upcall_pending() {
             if deadline != 0 {
                 // Two things can end this wait -- a signal or the clock -- so
                 // the thread is registered with both and blocks once. Spinning
@@ -1100,10 +1304,19 @@ fn sys_wait(args: &Args) -> Result<i64, Error> {
         for object in &objects {
             object.header().signals().queue().unpark(&thread);
         }
+        if thread.upcall_pending() {
+            uaccess::write_array(args.a0, &items)?;
+            return Err(Error::Interrupted);
+        }
     }
 }
 
-/// `object_signal(handle, set, clear) -> status`
+/// `object_signal(handle, set, clear, options) -> status`
+///
+/// With bit 0 of `options`, the bits change on a channel's *peer* endpoint
+/// instead: how a server tells its client something without a message the
+/// client would have to be receiving (the console raising Ctrl+C on the
+/// shell's end).
 fn sys_object_signal(args: &Args) -> Result<i64, Error> {
     let process = current()?;
     let handle = process
@@ -1115,6 +1328,12 @@ fn sys_object_signal(args: &Args) -> Result<i64, Error> {
     // would make every `wait` untrustworthy.
     let set = Signals(args.a1 as u32).and(Signals::USER_MASK);
     let clear = Signals(args.a2 as u32).and(Signals::USER_MASK);
+    if args.a3 & 1 != 0 {
+        let channel = object_arc::<Channel>(handle.object())?;
+        let peer = channel.peer().ok_or(Error::PeerClosed)?;
+        peer.header().signals().update(set, clear);
+        return Ok(0);
+    }
     handle.object().header().signals().update(set, clear);
     Ok(0)
 }

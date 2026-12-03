@@ -19,7 +19,11 @@ OUTPUT_FORMAT(elf64-x86-64)
 OUTPUT_ARCH(i386:x86-64)
 ENTRY(_start)
 
-PROGRAM_BASE = 0x0000000000400000;
+/* Where the image is linked. Programs take the conventional 0x400000;
+ * `linux` (user/lx/linux) moves itself out of the way, to 1 GiB, with
+ * --defsym=LX_PROGRAM_BASE=..., because the Linux binaries it loads want
+ * that address. (Below 2 GiB: musl's libc.a is not position-independent.) */
+PROGRAM_BASE = DEFINED(LX_PROGRAM_BASE) ? LX_PROGRAM_BASE : 0x0000000000400000;
 
 PHDRS
 {

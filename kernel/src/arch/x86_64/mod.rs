@@ -17,6 +17,7 @@ pub mod port;
 pub mod ps2;
 pub mod qemu;
 pub mod segmentation;
+pub mod smp;
 pub mod trap;
 
 pub use boot::{KERNEL_VMA, PHYSMAP_BASE};
@@ -44,6 +45,7 @@ pub unsafe fn init_boot_cpu() {
     unsafe {
         segmentation::init(0);
         percpu::init(0, 0);
+        cpu::enable_xsave();
         trap::init_idt();
         interrupt::init();
     }

@@ -365,3 +365,58 @@ pub struct DmaInfo {
     /// Length in bytes, rounded up to the allocator's block size.
     pub len: u64,
 }
+
+/// [`UpcallFrame::kind`]: interrupt bits raised by `thread_interrupt` or
+/// `process_interrupt`, in [`UpcallFrame::bits`].
+pub const UPCALL_INTERRUPT: u64 = 0;
+/// [`UpcallFrame::kind`]: the thread faulted; see [`UpcallFrame::vector`].
+pub const UPCALL_FAULT: u64 = 1;
+/// [`UpcallFrame::kind`]: the thread executed `syscall` outside its
+/// process's native range. `rax` and the argument registers are as the
+/// instruction left them; the runtime answers in `rax` and resumes with
+/// `upcall_return`.
+pub const UPCALL_SYSCALL: u64 = 2;
+
+/// What the kernel writes on a thread's stack when it diverts the thread to
+/// its process's upcall entry: why, and every general-purpose register of the
+/// context it interrupted. The entry is called with a pointer to this in
+/// `rdi`; `upcall_return` with that pointer resumes the context, with any
+/// changes the runtime made to it (a handler that skips a faulting
+/// instruction moves `rip`). x87/SSE state is not included: the runtime saves
+/// it itself if the code it runs may use it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(missing_docs)] // the registers are named for themselves
+pub struct UpcallFrame {
+    /// [`UPCALL_INTERRUPT`] or [`UPCALL_FAULT`].
+    pub kind: u64,
+    /// The interrupt bits delivered (all that were pending).
+    pub bits: u64,
+    /// For a fault: the CPU exception vector (14 page fault, 13 general
+    /// protection, 0 divide error, 6 invalid opcode, ...).
+    pub vector: u64,
+    /// For a fault: the exception's error code.
+    pub error_code: u64,
+    /// For a page fault: the faulting address.
+    pub address: u64,
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    /// Keeps the frame a multiple of 16 bytes.
+    pub _reserved: u64,
+}

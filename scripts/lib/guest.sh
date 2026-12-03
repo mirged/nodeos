@@ -27,14 +27,16 @@ boot_guest() {
     rm -f "${LOG}"
     # shellcheck disable=SC2086 # ACCEL is a list of options
     qemu-system-x86_64 ${ACCEL} \
-        -machine q35 -cpu qemu64 -smp 1 -m "${MEMORY}" -boot d -no-reboot \
-        -cdrom "${ISO}" -serial "file:${LOG}" -display none \
+        -machine q35 -cpu "${CPU:-max}" -smp "${SMP:-4}" -m "${MEMORY}" -boot d -no-reboot \
+        -cdrom "${ISO}" -serial "file:${LOG}" -display "${QEMU_DISPLAY:-none}" \
         -audiodev "${AUDIODEV}" -device AC97,audiodev=snd0 \
         -netdev user,id=net0 -device e1000,netdev=net0 \
         -drive file="${DISK}",if=virtio,format=raw \
         -monitor tcp:127.0.0.1:${PORT},server,nowait >/dev/null 2>&1 &
     QEMU_PID=$!
     trap cleanup EXIT
+    # Stopping the script stops its guest: no QEMU left behind.
+    trap 'cleanup; exit 143' TERM INT HUP
 }
 
 cleanup() { kill "${QEMU_PID}" 2>/dev/null; wait "${QEMU_PID}" 2>/dev/null; }
@@ -81,7 +83,9 @@ type_line() {
 # only way to tell the shell's own output apart from a child it launched -- has
 # to be matched with the escapes taken out, or it silently never matches and
 # the test blames the guest.
-plain_log() { sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\r$//' "${LOG}"; }
+# A reader that stops early (`grep -q`) kills sed with SIGPIPE, and under
+# `pipefail` that would fail the whole check even though the line matched.
+plain_log() { sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\r$//' "${LOG}" 2>/dev/null || true; }
 
 # A line in the serial log, waited for. Everything a test asks the guest to do
 # happens asynchronously -- it types at a machine running at its own speed -- so

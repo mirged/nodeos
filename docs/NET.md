@@ -247,14 +247,15 @@ listening socket, and the stack still returns `EOPNOTSUPP` for `listen`.
   user-mode network offers none that routes.
 * **No TLS.** curl's `--without-ssl` is the honest state: an HTTPS fetch needs a
   TLS library built against this musl and liblx (mbedTLS is the smallest fit),
-  an entropy source good enough for keys (liblx's `getrandom` is a xorshift),
+  an entropy source good enough for keys (the kernel's `entropy` is ChaCha20,
+  but seeded from timing jitter on CPUs without `RDRAND`),
   and a CA bundle on the disk at the path curl is told to read.
 * **No DHCP renewal**, and one lease per boot. A long session on a network with
   short leases would lose its address; keeping the DHCP socket and renewing is a
   small change once the socket table can spare the slot.
-* **One connection at a time per process**, because NodeOS has no threads
-  (docs/MUSL.md, K2). curl works; a program that wants parallel transfers does
-  not.
+* **Parallel transfers are untested.** Threads now work (docs/MUSL.md, K2),
+  but curl is built without a threaded resolver and nothing exercises several
+  sockets from several threads at once.
 * **UDP datagrams larger than the caller's buffer are dropped**, not truncated:
   `recvfrom` on a socket with a small buffer loses the packet. DNS answers fit
   in the 512 bytes musl asks for.

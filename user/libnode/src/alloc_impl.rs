@@ -6,10 +6,11 @@
 //! more can map its own memory objects and manage them itself -- there is no
 //! reason the runtime's allocator has to be everyone's allocator.
 //!
-//! The classes run to 64 KiB precisely so that those message buffers are
-//! covered. Anything larger is bump-allocated and never reclaimed, which is a
-//! real limit rather than an oversight: a program churning blocks that big
-//! should be managing a memory object itself.
+//! The classes run to 64 KiB so that those message buffers are covered, and
+//! on to 16 MiB for the big temporary buffers a long-running service makes.
+//! Anything larger is bump-allocated and never reclaimed, which is a real
+//! limit rather than an oversight: a program churning blocks that big should
+//! be managing a memory object itself.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
@@ -20,7 +21,7 @@ use nodeos_abi::types::{MapFlags, MapWindow};
 use crate::mem::Vmo;
 use crate::sync::SpinLock;
 
-/// Number of size classes: 16, 32, ... 64 KiB.
+/// Number of size classes: 16, 32, ... 16 MiB.
 ///
 /// The upper classes exist because of one allocation in particular: the reply
 /// buffer `Channel::call` builds, which is 4 KiB by default. Anything above the
@@ -29,7 +30,13 @@ use crate::sync::SpinLock;
 /// heap ran out. Covering the message-buffer sizes makes the arena reusable for
 /// the traffic a NodeOS service actually generates, which is what it was always
 /// meant to be sized for.
-const CLASSES: usize = 13;
+///
+/// The classes above 64 KiB are for long-running services whose big buffers
+/// come and go -- the file service lists directories of thousands of entries
+/// for every program that loads a game's data, and a bump allocation per
+/// listing ran it out of heap. A power of two wastes up to half of a block,
+/// but the heap's pages are committed only as they are touched.
+const CLASSES: usize = 21;
 const MIN_SHIFT: usize = 4;
 const MAX_SMALL: usize = 1 << (MIN_SHIFT + CLASSES - 1);
 

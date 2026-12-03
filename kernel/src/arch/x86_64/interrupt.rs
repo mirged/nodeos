@@ -105,10 +105,10 @@ fn reschedule_interrupt(_frame: &mut TrapFrame) {
 }
 
 fn tlb_shootdown_interrupt(_frame: &mut TrapFrame) {
-    // Reloading CR3 flushes every non-global entry. A finer-grained scheme
-    // (per-page `invlpg` driven by a queue) is a later optimisation.
-    // SAFETY: rewriting CR3 with its current value is always valid.
-    unsafe { cpu::write_cr3(cpu::read_cr3()) };
+    // The sender set this CPU's flush request and waits for it to clear
+    // (`smp::shootdown`). Reloading CR3 flushes every non-global entry; a
+    // finer-grained scheme (per-page `invlpg`) is a later optimisation.
+    super::smp::service_flush();
 }
 
 /// Start delivering input from the PS/2 controller: scancodes on IRQ1, mouse

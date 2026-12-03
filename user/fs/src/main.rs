@@ -403,8 +403,22 @@ fn stat(service: &mut Service, client: usize, message: Message) {
     succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_STAT)).with_payload(stat.bytes()));
 }
 
+/// The most listing one reply carries: under the 64 KiB message limit,
+/// and what liblx's buffer holds.
+const LIST_PAGE: usize = 60 * 1024;
+
 fn list(service: &mut Service, client: usize, message: Message) {
-    let Some(path) = path_of(&message) else {
+    // "path", or "path\0start": a directory too big for one message is read
+    // in pages, each starting at the entry the last one stopped before; a
+    // page with no entries is the end.
+    let (path_bytes, start) = match message.payload.iter().position(|b| *b == 0) {
+        Some(at) => {
+            let start = core::str::from_utf8(&message.payload[at + 1..]).ok().and_then(|s| s.trim().parse::<usize>().ok());
+            (&message.payload[..at], start)
+        }
+        None => (&message.payload[..], Some(0)),
+    };
+    let (Some(path), Some(start)) = (core::str::from_utf8(path_bytes).ok().map(|p| String::from(p.trim())), start) else {
         fail(service, client, &message, Error::InvalidArgument);
         return;
     };
@@ -418,7 +432,11 @@ fn list(service: &mut Service, client: usize, message: Message) {
     // along after a tab so a client that only wants names can cut at it, and
     // `ls` does not have to stat every entry it just listed.
     let mut payload = Vec::new();
-    for item in listing {
+    for item in listing.into_iter().skip(start) {
+        // name, tab, type, tab, up to 20 digits, NUL.
+        if payload.len() + item.name.len() + 24 > LIST_PAGE {
+            break;
+        }
         payload.extend_from_slice(item.name.as_bytes());
         payload.push(b'\t');
         payload.push(if item.directory { b'd' } else { b'f' });
@@ -486,7 +504,11 @@ fn find_open(service: &Service, client: usize, node: u64) -> Option<usize> {
 }
 
 fn succeed(service: &Service, client: usize, request: &Message, reply: Message) {
-    let _ = service.clients[client].reply(request, reply);
+    // A reply that cannot be sent (too big for a message) must still answer
+    // the call, or the caller waits forever.
+    if service.clients[client].reply(request, reply).is_err() {
+        fail(service, client, request, Error::NoSpace);
+    }
 }
 
 fn fail(service: &Service, client: usize, request: &Message, status: Error) {
