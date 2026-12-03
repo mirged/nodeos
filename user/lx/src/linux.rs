@@ -138,15 +138,23 @@ pub fn synthetic_file(path: &str) -> Option<alloc::string::String> {
             if cpus == 1 { String::from("0\n") } else { alloc::format!("0-{}\n", cpus - 1) }
         }
         "/proc/cpuinfo" => {
+            // One package of `cpus` cores, one thread each: programs size
+            // their thread pools from "cpu cores" and "siblings".
+            let flags = cpu_flags();
             let mut out = String::new();
             for cpu in 0..cpus {
                 out.push_str(&alloc::format!(
-                    "processor\t: {cpu}\nvendor_id\t: NodeOS\nmodel name\t: x86-64\ncpu MHz\t\t: 2000.000\nflags\t\t: fpu sse sse2\n\n"
+                    "processor\t: {cpu}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: NodeOS x86-64 \
+                     processor\ncpu MHz\t\t: 2000.000\nphysical id\t: 0\nsiblings\t: {cpus}\ncore id\t\t: {cpu}\n\
+                     cpu cores\t: {cpus}\napicid\t\t: {cpu}\nflags\t\t: {flags}\n\n"
                 ));
             }
             out
         }
-        "/proc/meminfo" => String::from("MemTotal:       524288 kB\nMemFree:        262144 kB\nMemAvailable:   262144 kB\n"),
+        "/proc/meminfo" => {
+            let (total, free) = (crate::memory_stat(0) >> 10, crate::memory_stat(1) >> 10);
+            alloc::format!("MemTotal:       {total} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\n")
+        }
         "/proc/self/status" => alloc::format!("Name:\t{}\nState:\tR (running)\nPid:\t2\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t{}\n",
             exe().rsplit('/').next().unwrap_or("linux"), crate::thread::live()),
         // uid 0 is the only user; its home is /home, where NodeOS keeps
@@ -157,9 +165,82 @@ pub fn synthetic_file(path: &str) -> Option<alloc::string::String> {
     })
 }
 
+/// The `/proc/cpuinfo` flags this CPU has, from `cpuid`.
+fn cpu_flags() -> alloc::string::String {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let (leaf1, leaf7) = (__cpuid(1), __cpuid_count(7, 0));
+    let mut flags = alloc::string::String::from("fpu tsc cx8 cmov mmx fxsr sse sse2 syscall nx lm");
+    let bits: [(u32, u32, &str); 15] = [
+        (leaf1.ecx, 0, "pni"),
+        (leaf1.ecx, 1, "pclmulqdq"),
+        (leaf1.ecx, 9, "ssse3"),
+        (leaf1.ecx, 12, "fma"),
+        (leaf1.ecx, 13, "cx16"),
+        (leaf1.ecx, 19, "sse4_1"),
+        (leaf1.ecx, 20, "sse4_2"),
+        (leaf1.ecx, 22, "movbe"),
+        (leaf1.ecx, 23, "popcnt"),
+        (leaf1.ecx, 25, "aes"),
+        (leaf1.ecx, 28, "avx"),
+        (leaf1.ecx, 29, "f16c"),
+        (leaf7.ebx, 3, "bmi1"),
+        (leaf7.ebx, 5, "avx2"),
+        (leaf7.ebx, 8, "bmi2"),
+    ];
+    for (register, bit, name) in bits {
+        if register & (1 << bit) != 0 {
+            flags.push(' ');
+            flags.push_str(name);
+        }
+    }
+    flags
+}
+
 /// Answer a Linux program's `syscall` (the upcall's frame).
 pub fn syscall(frame: &mut UpcallFrame) {
     let n = frame.rax as i64;
+    let tracing = crate::TRACE.load(core::sync::atomic::Ordering::Relaxed);
+    // A program aborting itself (glibc's abort after a failed check):
+    // where it was, for the record, before its own handlers run.
+    const SIGABRT: u64 = 6;
+    let abort = match n {
+        62 | 200 => frame.rsi == SIGABRT,
+        234 => frame.rdx == SIGABRT,
+        _ => false,
+    };
+    if crate::STATS.load(core::sync::atomic::Ordering::Relaxed) {
+        crate::stats::count(n);
+    }
+    if abort {
+        libnode::println!("lx: abort: from {:#x}", frame.rip);
+        crate::signal::report_fault(frame.rip, frame.rsp);
+    }
+    if tracing {
+        // The path, for calls that take one.
+        let path = match n {
+            2 | 4 | 6 | 21 | 59 | 83 | 84 | 87 | 89 => frame.rdi,
+            257 | 262 | 263 | 267 | 269 | 280 => frame.rsi,
+            _ => 0,
+        };
+        if path != 0 {
+            // SAFETY: the Linux contract: a NUL-terminated string. A bad
+            // pointer faults, as the call itself would have.
+            let bytes = unsafe { core::ffi::CStr::from_ptr(path as *const core::ffi::c_char) }.to_bytes();
+            libnode::println!(
+                "lx: trace: [{}] {n} path {}",
+                crate::thread::gettid(),
+                core::str::from_utf8(bytes).unwrap_or("?")
+            );
+        }
+        libnode::println!(
+            "lx: trace: [{}] {n} ({:#x}, {:#x}, {:#x}, {:#x})",
+            crate::thread::gettid(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10
+        );
+    }
     loop {
         let slot = crate::signal::enter();
         let result = match n {
@@ -181,6 +262,9 @@ pub fn syscall(frame: &mut UpcallFrame) {
             },
         };
         let restart = crate::signal::leave(slot, result == -EINTR);
+        if tracing {
+            libnode::println!("lx: trace: [{}] {n} -> {result:#x}", crate::thread::gettid());
+        }
         if !(restart && crate::restartable(n)) {
             frame.rax = result as u64;
             return;

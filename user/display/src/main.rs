@@ -1,15 +1,19 @@
-//! Fullscreen display/input broker. No desktop, windows, chrome or pointer.
+//! Fullscreen display/input broker. No desktop, windows or chrome.
 //! The shell console owns the base surface; an explicitly launched program
 //! temporarily takes the screen. Its exit restores the console's pixels.
+//! Keys and the mouse go to the surface in front; the pointer is the
+//! client's to draw (surfaces are full-screen, so its coordinates are the
+//! screen's).
 #![no_std]
 #![no_main]
 extern crate alloc;
 mod keyboard;
+mod mouse;
 use alloc::{string::String, vec::Vec};
 use libdraw::Canvas;
 use libnode::abi::{
     message::MessageFlags,
-    proto::{self, wm_event, wm_mod},
+    proto::{self, wm_button, wm_event, wm_mod},
     types::{MapFlags, MapWindow},
     Rights, Signals,
 };
@@ -38,6 +42,8 @@ struct Display {
     focus: Option<usize>,
     next_client: u32,
     meta_used: bool,
+    /// Where the pointer is, for a surface that comes to the front.
+    pointer: mouse::Pointer,
 }
 fn run(mut env: Env) -> i32 {
     let Some(fb) = env.take_extra(0).map(Device::from_handle) else {
@@ -46,6 +52,8 @@ fn run(mut env: Env) -> i32 {
     let Some(keyboard) = env.take_extra(0).map(Device::from_handle) else {
         return 1;
     };
+    // The mouse: absent on a kernel that does not grant it.
+    let mouse = env.take_extra(0).map(Device::from_handle);
     let Some(control) = env.take_bootstrap() else {
         return 1;
     };
@@ -68,6 +76,7 @@ fn run(mut env: Env) -> i32 {
             info.pitch,
         )
     };
+    let mut pointer = mouse::Decoder::new(info.width, info.height);
     let mut display = Display {
         screen,
         clients: Vec::new(),
@@ -75,11 +84,14 @@ fn run(mut env: Env) -> i32 {
         focus: None,
         next_client: 1,
         meta_used: false,
+        pointer: pointer.pointer(),
     };
     display.screen.clear(0x101010);
     println!(
-        "display: fullscreen {}x{}, keyboard only",
-        info.width, info.height
+        "display: fullscreen {}x{}, keyboard{}",
+        info.width,
+        info.height,
+        if mouse.is_some() { " and mouse" } else { " only" }
     );
     let mut decoder = keyboard::Decoder::new();
     loop {
@@ -87,6 +99,10 @@ fn run(mut env: Env) -> i32 {
         let mut items = Vec::new();
         items.push((control.handle().raw(), Signals::READABLE));
         items.push((keyboard.handle().raw(), Signals::READABLE));
+        if let Some(mouse) = &mouse {
+            items.push((mouse.handle().raw(), Signals::READABLE));
+        }
+        let first_client = items.len();
         for client in &display.clients {
             items.push((
                 client.channel.handle().raw(),
@@ -114,8 +130,20 @@ fn run(mut env: Env) -> i32 {
                     }
                 }
             }
+            2 if mouse.is_some() => {
+                let mut bytes = [0; 96];
+                if let Ok(count) = mouse.as_ref().unwrap().read(&mut bytes) {
+                    for byte in &bytes[..count] {
+                        let before = pointer.pointer();
+                        if let Some(now) = pointer.feed(*byte) {
+                            display.pointer = now;
+                            pointer_event(&display, before, now);
+                        }
+                    }
+                }
+            }
             _ => {
-                let client = index - 2;
+                let client = index - first_client;
                 if signals.contains(Signals::READABLE) {
                     if let Ok(message) = display.clients[client].channel.try_receive() {
                         request(&mut display, client, message);
@@ -312,6 +340,10 @@ fn find(d: &Display, client: u32, id: u32) -> Option<usize> {
 fn event(d: &Display, index: usize, mut value: proto::WmEvent) {
     let s = &d.surfaces[index];
     value.surface = s.id;
+    if value.kind == wm_event::FOCUS_IN {
+        // The pointer is over the surface now: say where.
+        (value.x, value.y, value.buttons) = (d.pointer.x, d.pointer.y, d.pointer.buttons);
+    }
     if let Some(c) = d.clients.iter().find(|c| c.id == s.client) {
         let mut m = Message::new(proto::WM_EVENT).with_payload(proto::Encoded::new(value).bytes());
         m.flags = MessageFlags::NON_BLOCKING;
@@ -371,6 +403,21 @@ fn key_event(d: &mut Display, key: keyboard::KeyEvent) {
                 ..Default::default()
             },
         );
+    }
+}
+/// Tell the surface in front what the mouse did: a motion event if it
+/// moved, then one button event per button that changed.
+fn pointer_event(d: &Display, before: mouse::Pointer, now: mouse::Pointer) {
+    let Some(index) = d.focus else { return };
+    let base = proto::WmEvent { x: now.x, y: now.y, buttons: now.buttons, ..Default::default() };
+    if (now.x, now.y) != (before.x, before.y) {
+        event(d, index, proto::WmEvent { kind: wm_event::POINTER_MOTION, ..base });
+    }
+    for button in [wm_button::LEFT, wm_button::RIGHT, wm_button::MIDDLE] {
+        if (before.buttons ^ now.buttons) & button != 0 {
+            let pressed = (now.buttons & button != 0) as u8;
+            event(d, index, proto::WmEvent { kind: wm_event::POINTER_BUTTON, button, pressed, ..base });
+        }
     }
 }
 fn cycle(d: &mut Display) {

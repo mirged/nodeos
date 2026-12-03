@@ -74,6 +74,20 @@ fn start(mut env: Env) -> i32 {
         None
     };
     crate::net::init(network);
+    // The display connection comes third, when the shell started this
+    // program on the screen (it is what doom and video use too).
+    if session.len() >= 3 {
+        crate::wl::set_display(session[2].raw().0);
+    }
+    if env.var("LX_TRACE").is_some() {
+        crate::TRACE.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    if env.var("LX_STATS").is_some() {
+        crate::STATS.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    if env.var("LX_WL_TRACE").is_some() {
+        crate::wl::TRACE.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     core::mem::forget(session);
 
     // NUL-terminated copies of the arguments and environment, which musl and

@@ -158,6 +158,12 @@ int main(int argc, char **argv)
 	if (stack == MAP_FAILED)
 		fail("cannot map a stack", path);
 	char *top = stack + STACK_SIZE;
+	/* Where a Wayland client finds the display: liblx's own compositor
+	 * (user/lx/src/wl.rs), unless the environment says otherwise. */
+	if (!getenv("XDG_RUNTIME_DIR"))
+		setenv("XDG_RUNTIME_DIR", "/run/nodeos", 0);
+	if (!getenv("WAYLAND_DISPLAY"))
+		setenv("WAYLAND_DISPLAY", "wayland-0", 0);
 	int nargs = argc - 1, nenv = 0;
 	while (environ[nenv])
 		nenv++;

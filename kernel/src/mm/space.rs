@@ -414,6 +414,56 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Throw away the contents of the private pages in `[addr, addr + len)`
+    /// (Linux `MADV_DONTNEED`): the next touch finds zeros, or for a
+    /// copy-on-write region the object underneath. Memory another space or
+    /// handle shares keeps its contents, as a shared mapping does on Linux.
+    /// Unmapped pages are ignored.
+    pub fn discard_range(&self, addr: u64, len: u64) -> Result<(), SpaceError> {
+        let end = check_range(addr, len)?;
+        // The overlapping regions, and whether each owns its object outright:
+        // every reference to it is one of this space's regions.
+        let work: Vec<(Region, bool)> = {
+            let regions = self.regions.lock();
+            // Decide before cloning: each clone is one more reference.
+            let exclusive: Vec<bool> = regions
+                .range(..end)
+                .filter(|(_, r)| r.end() > addr)
+                .map(|(_, r)| {
+                    let mine = regions.values().filter(|other| Arc::ptr_eq(&other.vmo, &r.vmo)).count();
+                    Arc::strong_count(&r.vmo) == mine
+                })
+                .collect();
+            regions.range(..end).filter(|(_, r)| r.end() > addr).map(|(_, r)| r.clone()).zip(exclusive).collect()
+        };
+        let mapper = self.mapper();
+        for (region, exclusive) in work.iter().map(|(r, e)| (r, *e)) {
+            let kind = region.vmo.kind();
+            let cow = region.flags.contains(MapFlags::COW);
+            if kind == VmoKind::Physical || (!cow && !(exclusive && kind == VmoKind::Anonymous)) {
+                continue;
+            }
+            let from = region.base.max(addr);
+            let to = region.end().min(end);
+            let mut virt = from;
+            while virt < to {
+                // SAFETY: this space owns the mapping; the page faults back in.
+                if let Some(entry) = unsafe { mapper.unmap(virt) } {
+                    if entry.is_present() {
+                        phys::decref(entry.pfn());
+                    }
+                }
+                if !cow {
+                    let index = ((region.vmo_offset + (virt - region.base)) / PAGE_SIZE as u64) as usize;
+                    region.vmo.discard_page(index);
+                }
+                virt += PAGE_SIZE as u64;
+            }
+        }
+        crate::arch::x86_64::smp::shootdown();
+        Ok(())
+    }
+
     /// Set the permissions of every page in `[addr, addr + len)`, splitting
     /// regions at the edges.
     ///

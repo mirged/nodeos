@@ -134,7 +134,7 @@ modules: tools user
 		--stack 256K --heap 4M --max-memory 32M
 	$(NXFPACK) $(USER_DIR)/fs -o $(MODULE_DIR)/fs.nxf --name fs --service --strict \
 		--cap FILE_READ --cap FILE_WRITE --cap FILE_CREATE --cap DEVICE --cap CHANNEL --cap MEMORY \
-		--stack 256K --heap 24M --max-memory 64M
+		--stack 256K --heap 128M --max-memory 256M
 	$(NXFPACK) $(USER_DIR)/doom -o $(MODULE_DIR)/doom.nxf --name doom \
 		--cap CHANNEL --cap MEMORY --cap CLOCK --cap AUDIO \
 		--stack 1M --heap 2M --max-memory 128M
@@ -329,6 +329,19 @@ test-linux: lx-apps $(ISO) $(DISK)
 	$(DISKTOOL) put $(DISK) build/linux-root/lib64 build/linux-root/usr /system/linux/
 	$(DISKTOOL) put $(DISK) build/linux-tests/* /home/linux/
 	@scripts/run-linux-test.sh
+
+# OpenGL in software: glvnd, Mesa's llvmpipe and EGL on liblx's Wayland
+# compositor, from a Linux root with Mesa in it (docs/HOI4.md, M5). Mesa and
+# LLVM are ~200 MiB, so this disk is larger.
+test-gl: DISK_SIZE_MB = 1024
+test-gl: lx-apps $(ISO) $(DISK)
+	scripts/build-linux-tests.sh
+	LINUX_ROOT=$(BUILD)/linux-root-gl scripts/build-linux-root.sh --gl build/linux-tests/eglgl
+	$(DISKTOOL) put $(DISK) $(LX_DIR)/*.nxf /system/commands/
+	$(DISKTOOL) mkdir $(DISK) /home/linux /system/linux
+	$(DISKTOOL) put $(DISK) $(BUILD)/linux-root-gl/lib64 $(BUILD)/linux-root-gl/usr /system/linux/
+	$(DISKTOOL) put $(DISK) build/linux-tests/eglgl /home/linux/
+	@scripts/run-gl-test.sh
 
 # The network stack, without curl in the way: DHCP, a TCP fetch from a server on
 # the host, and a DNS lookup for a name on the internet, driven by `netprobe`.

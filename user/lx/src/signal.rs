@@ -397,6 +397,36 @@ fn fault_signal(vector: u64) -> i32 {
     }
 }
 
+/// Name where a fatal fault happened: the library and offset, and the
+/// library addresses on the stack, which are mostly return addresses -- a
+/// rough backtrace, for `addr2line`. A fault while reading the stack ends
+/// the report, not the process twice over.
+pub(crate) fn report_fault(rip: u64, rsp: u64) {
+    static REPORTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if REPORTING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some((path, offset)) = crate::mm::describe(rip) {
+        libnode::println!("lx: fault: in {path} at {offset:#x}");
+    }
+    if rsp % 8 != 0 || rsp == 0 {
+        return;
+    }
+    let mut shown = 0;
+    for i in 0..512u64 {
+        // SAFETY: a read of the faulting thread's stack; a fault here is
+        // caught by REPORTING above.
+        let word = unsafe { ((rsp + i * 8) as *const u64).read_volatile() };
+        if let Some((path, offset)) = crate::mm::describe(word) {
+            libnode::println!("lx: fault:   stack+{:#x}: {path} at {offset:#x}", i * 8);
+            shown += 1;
+            if shown == 40 {
+                break;
+            }
+        }
+    }
+}
+
 /// Called by [`__lx_upcall`] with the frame the kernel wrote.
 extern "C" fn upcall_dispatch(frame: &mut UpcallFrame) {
     if frame.kind == UPCALL_SYSCALL {
@@ -416,6 +446,7 @@ extern "C" fn upcall_dispatch(frame: &mut UpcallFrame) {
                 "lx: fault: vector {} at {:#x}, address {:#x}",
                 frame.vector, frame.rip, frame.address
             );
+            report_fault(frame.rip, frame.rsp);
             die(signal);
         }
         let code = match (frame.vector, frame.error_code & 1) {

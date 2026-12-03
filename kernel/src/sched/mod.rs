@@ -57,6 +57,9 @@ struct CpuScheduler {
     prev: IrqSpinLock<Option<Arc<Thread>>>,
     /// Whether this CPU runs the scheduler, so threads may be queued here.
     online: AtomicBool,
+    /// Whether this CPU is running a thread other than its idle thread:
+    /// placement counts it with the queue.
+    busy: AtomicBool,
 }
 
 impl CpuScheduler {
@@ -69,6 +72,7 @@ impl CpuScheduler {
             last_switch_ns: IrqSpinLock::new(0),
             prev: IrqSpinLock::new(None),
             online: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
         }
     }
 }
@@ -225,10 +229,12 @@ pub fn enqueue(thread: &Arc<Thread>) {
     // whole queue.
     // One queue lock at a time: holding two (or the same one twice, when
     // they are the same CPU's) would deadlock.
-    let length = |c: usize| scheduler(c).queue.lock().len();
+    // Load: the threads waiting, and the one running if there is one. A CPU
+    // busy with an empty queue is not as free as an idle one.
+    let length = |c: usize| scheduler(c).queue.lock().len() + scheduler(c).busy.load(Ordering::Acquire) as usize;
     let idlest = (0..MAX_CPUS).filter(|c| usable(*c)).min_by_key(|c| length(*c)).unwrap_or(0);
     let idlest_len = length(idlest);
-    let cpu = if preferred != u32::MAX && usable(preferred as usize) && length(preferred as usize) <= idlest_len + 1 {
+    let cpu = if preferred != u32::MAX && usable(preferred as usize) && length(preferred as usize) <= idlest_len {
         preferred as usize
     } else {
         idlest
@@ -250,32 +256,51 @@ pub fn enqueue(thread: &Arc<Thread>) {
 /// between re-checking its condition and [`block_current`], and dropping the
 /// wakeup here would leave it asleep on a condition that is already true. The
 /// wakeup is recorded on the thread instead, and `block_current` consumes it.
+///
+/// Exactly one party queues a woken thread, or two CPUs could run it on one
+/// stack. A thread woken while it is still on its CPU (it marked itself
+/// blocked and is on its way into [`schedule`]) is queued here, by the waker,
+/// once that CPU has switched away; `schedule` sees it `Ready` and leaves it
+/// alone. The one exception is this CPU's own current thread, interrupted
+/// before it reached `schedule`: waiting for it would wait for ourselves, so
+/// its block is cancelled instead (`Running`), and `schedule` treats it as
+/// preempted.
 pub fn wake(thread: &Arc<Thread>) -> bool {
     match thread.state() {
-        ThreadState::Blocked => {
-            if thread.transition(ThreadState::Blocked, ThreadState::Ready) {
-                // It may have blocked on another CPU that is still switching
-                // away from it: queueing it before that finishes could let a
-                // third CPU run it on the same stack.
-                // Unless it is this CPU's own current thread, interrupted
-                // between marking itself blocked and calling the scheduler:
-                // waiting for it here would wait for ourselves.
-                let here = scheduler(this_cpu()).current.lock().as_ref().is_some_and(|t| Arc::ptr_eq(t, thread));
-                while !here && thread.on_cpu() {
-                    crate::arch::x86_64::smp::service_flush();
-                    core::hint::spin_loop();
-                }
-                enqueue(thread);
-                true
-            } else {
-                false
-            }
-        }
+        ThreadState::Blocked => wake_blocked(thread),
         ThreadState::Dead => false,
         _ => {
+            // Still running: leave the wakeup where `block_current` looks
+            // for it. The thread may have blocked since the state was read,
+            // after it looked -- so look again, after publishing the flag.
+            // One of the two sides sees the other (both fence between their
+            // store and their load); a wakeup both act on costs one spurious
+            // pass through the caller's loop.
             thread.set_wake_pending();
-            false
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            thread.state() == ThreadState::Blocked && wake_blocked(thread)
         }
+    }
+}
+
+/// Make a thread seen `Blocked` runnable, if it still is.
+fn wake_blocked(thread: &Arc<Thread>) -> bool {
+    let here = scheduler(this_cpu()).current.lock().as_ref().is_some_and(|t| Arc::ptr_eq(t, thread));
+    if here {
+        return thread.transition(ThreadState::Blocked, ThreadState::Running);
+    }
+    if thread.transition(ThreadState::Blocked, ThreadState::Ready) {
+        // It may have blocked on another CPU that is still switching
+        // away from it: queueing it before that finishes could let a
+        // third CPU run it on the same stack.
+        while thread.on_cpu() {
+            crate::arch::x86_64::smp::service_flush();
+            core::hint::spin_loop();
+        }
+        enqueue(thread);
+        true
+    } else {
+        false
     }
 }
 
@@ -289,18 +314,22 @@ pub fn wake(thread: &Arc<Thread>) -> bool {
 /// that re-check their condition, so an early return costs one extra pass.
 pub fn block_current() {
     let Some(thread) = current_thread() else { return };
-    if thread.take_wake_pending() {
+    // Blocked first, then the check: see `wake`.
+    thread.set_state(ThreadState::Blocked);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    if thread.take_wake_pending() && thread.transition(ThreadState::Blocked, ThreadState::Running) {
         return;
     }
-    thread.set_state(ThreadState::Blocked);
+    // Either nothing woke it, or a waker has already moved it to `Ready`
+    // and is waiting for this CPU to leave it before queueing it.
     schedule();
 }
 
-/// Give up the CPU voluntarily.
+/// Give up the CPU voluntarily. The thread stays `Running`, which
+/// `schedule` reads as "put me back in the queue".
 pub fn yield_now() {
-    let Some(thread) = current_thread() else { return };
-    if thread.state() == ThreadState::Running {
-        thread.set_state(ThreadState::Ready);
+    if current_thread().is_none() {
+        return;
     }
     schedule();
 }
@@ -384,6 +413,22 @@ fn tick(_frame: &mut TrapFrame) {
     }
 }
 
+/// A thread for idle CPU `cpu` from the longest other queue: one that may
+/// run here and is not still on the CPU that queued it (a preempted thread
+/// is queued before its CPU has switched away from it).
+fn steal(cpu: usize) -> Option<Arc<Thread>> {
+    let victim = (0..MAX_CPUS)
+        .filter(|c| *c != cpu && scheduler(*c).online.load(Ordering::Acquire))
+        .max_by_key(|c| scheduler(*c).queue.lock().len())?;
+    let mut queue = scheduler(victim).queue.lock();
+    let thread = queue.dequeue()?;
+    if thread.on_cpu() || !thread.params().may_run_on(cpu as u32) {
+        queue.enqueue(thread);
+        return None;
+    }
+    Some(thread)
+}
+
 /// Run the scheduler: pick the next thread and switch to it.
 ///
 /// Safe to call from any kernel context that holds no locks.
@@ -404,10 +449,12 @@ pub fn schedule() {
     let next = {
         let mut queue = sched.queue.lock();
         // Put the outgoing thread back before choosing, so that a thread which
-        // is still the best candidate simply gets picked again.
+        // is still the best candidate simply gets picked again. Only a
+        // `Running` one: a `Ready` one blocked and was woken on another CPU,
+        // which queues it as soon as this switch is done (`wake`).
         if let Some(thread) = &current {
             match thread.state() {
-                ThreadState::Running | ThreadState::Ready => {
+                ThreadState::Running => {
                     let is_idle = sched
                         .idle
                         .lock()
@@ -427,6 +474,8 @@ pub fn schedule() {
         }
         queue.dequeue()
     };
+    // Nothing of our own: take work queued behind a busy CPU.
+    let next = next.or_else(|| steal(cpu));
 
     let next = match next {
         Some(thread) => thread,
@@ -459,6 +508,8 @@ pub fn schedule() {
     next.set_state(ThreadState::Running);
     next.set_on_cpu(true);
     next.set_last_cpu(cpu as u32);
+    let next_is_idle = sched.idle.lock().as_ref().is_some_and(|idle| Arc::ptr_eq(idle, &next));
+    sched.busy.store(!next_is_idle, Ordering::Release);
     let params = next.params();
     next.timeslice_ns.store(params.class.default_timeslice_ns(), Ordering::Relaxed);
 

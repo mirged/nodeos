@@ -3,6 +3,8 @@
 use nodeos_abi::Error;
 
 pub const ENOENT: i64 = 2;
+pub const ENXIO: i64 = 6;
+pub const EISCONN: i64 = 106;
 pub const ESRCH: i64 = 3;
 pub const EINTR: i64 = 4;
 pub const EAGAIN: i64 = 11;

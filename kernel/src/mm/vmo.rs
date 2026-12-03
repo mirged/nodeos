@@ -212,6 +212,18 @@ impl Vmo {
         Ok(Some(pfn))
     }
 
+    /// Give up page `index` of an anonymous object: it reads as zeros again
+    /// the next time it is committed. Other kinds keep their pages.
+    pub fn discard_page(&self, index: usize) {
+        if self.kind != VmoKind::Anonymous {
+            return;
+        }
+        let old = self.inner.lock().pages.get_mut(index).and_then(Option::take);
+        if let Some(pfn) = old {
+            phys::decref(pfn);
+        }
+    }
+
     /// Install `pfn` as the backing for page `index`. Used by pagers and by the
     /// loader, which writes program segments straight into the object.
     ///

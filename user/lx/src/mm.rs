@@ -15,7 +15,26 @@
 use nodeos_abi::types::{MapFlags, MapWindow};
 use nodeos_abi::Syscall;
 
+use alloc::string::String;
+use alloc::vec::Vec;
+use libnode::sync::SpinLock;
+
 use crate::errno::*;
+
+/// Which file each file mapping came from: `(base, length, file offset,
+/// path)`. Only for reports -- a fault names the library and the offset in
+/// it, which is what `addr2line` wants.
+static FILE_MAPS: SpinLock<Vec<(u64, u64, u64, String)>> = SpinLock::new(Vec::new());
+
+/// `path+offset` for an address inside a file mapping.
+pub fn describe(addr: u64) -> Option<(String, u64)> {
+    let maps = FILE_MAPS.lock();
+    // The newest mapping wins: a range may have been mapped over.
+    maps.iter()
+        .rev()
+        .find(|(base, len, _, _)| addr >= *base && addr < base + len)
+        .map(|(base, _, offset, path)| (path.clone(), addr - base + offset))
+}
 
 const PAGE: u64 = 4096;
 
@@ -54,6 +73,12 @@ pub unsafe fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: 
         Err(errno) => return -errno,
     };
 
+    // A memfd is mapped shared, from its own memory object.
+    if flags & MAP_ANONYMOUS == 0 {
+        if let Some(result) = crate::fs::mmap_memfd(fd, len, offset, prot & PROT_WRITE != 0) {
+            return result;
+        }
+    }
     // SAFETY: scalar arguments.
     let raw = unsafe { libnode::sys::syscall2(Syscall::MemoryAllocate, len, 0) };
     let vmo = match libnode::sys::status(raw) {
@@ -90,7 +115,14 @@ pub unsafe fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: 
     }
     close(vmo);
     match result {
-        Ok(base) => base,
+        Ok(base) => {
+            if flags & MAP_ANONYMOUS == 0 {
+                if let Some(path) = crate::fs::file_path(fd) {
+                    FILE_MAPS.lock().push((base as u64, len, offset, path));
+                }
+            }
+            base
+        }
         Err(error) => -from_error(error),
     }
 }
@@ -126,6 +158,45 @@ pub fn munmap(addr: u64, len: u64) -> i64 {
         Ok(_) => 0,
         Err(error) => -from_error(error),
     }
+}
+
+/// `madvise`: the advice that changes what memory holds is
+/// `MADV_DONTNEED` (and `MADV_REMOVE`), after which private pages read as
+/// zeros -- glibc's malloc counts on it when an arena shrinks and grows back.
+/// The rest is a hint, taken as one. File mappings keep their bytes: liblx's
+/// are private copies it cannot re-read.
+pub fn madvise(addr: u64, len: u64, advice: i32) -> i64 {
+    const MADV_DONTNEED: i32 = 4;
+    const MADV_REMOVE: i32 = 9;
+    if addr % PAGE != 0 {
+        return -EINVAL;
+    }
+    if (advice != MADV_DONTNEED && advice != MADV_REMOVE) || len == 0 {
+        return 0;
+    }
+    let len = len.div_ceil(PAGE) * PAGE;
+    let end = addr + len;
+    // The parts of the range outside file mappings.
+    let mut files: alloc::vec::Vec<(u64, u64)> = FILE_MAPS
+        .lock()
+        .iter()
+        .filter(|(base, size, _, _)| *base < end && base + size > addr)
+        .map(|(base, size, _, _)| (*base, base + size))
+        .collect();
+    files.sort_unstable();
+    let mut cursor = addr;
+    for (from, to) in files.into_iter().chain(core::iter::once((end, end))) {
+        if from > cursor {
+            let stop = from.min(end);
+            // SAFETY: scalar arguments; the kernel checks the range.
+            let raw = unsafe { libnode::sys::syscall3(Syscall::MemoryDiscard, 0, cursor, stop - cursor) };
+            if let Err(error) = libnode::sys::status(raw) {
+                return -from_error(error);
+            }
+        }
+        cursor = cursor.max(to);
+    }
+    0
 }
 
 pub fn mprotect(addr: u64, len: u64, prot: i32) -> i64 {

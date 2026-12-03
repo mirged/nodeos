@@ -133,11 +133,20 @@ pub enum Syscall {
     ThreadGetFsBase = 46,
     /// How many CPUs run the scheduler.
     CpuCount = 47,
+    /// The permissions of the mapping covering an address, as `MapFlags`
+    /// bits, or `NotFound` if nothing is mapped there (Linux's `mincore`).
+    MemoryQuery = 48,
+    /// Machine memory, in bytes: `which` 0 is all usable RAM, 1 what is
+    /// free (Linux's `sysinfo` and `/proc/meminfo`).
+    MemoryStats = 49,
+    /// `memory_discard(space, address, len)`: the pages of a private range
+    /// are thrown away and read back as zeros (Linux `MADV_DONTNEED`).
+    MemoryDiscard = 50,
 }
 
 impl Syscall {
     /// Highest implemented syscall number.
-    pub const MAX: u64 = Self::CpuCount as u64;
+    pub const MAX: u64 = Self::MemoryDiscard as u64;
 
     /// Decode a raw syscall number.
     pub const fn from_u64(value: u64) -> Option<Self> {
@@ -193,7 +202,10 @@ impl Syscall {
             44 => Self::ThreadSetAltStack,
             45 => Self::ProcessSetNativeRange,
             46 => Self::ThreadGetFsBase,
-            _ => Self::CpuCount,
+            47 => Self::CpuCount,
+            48 => Self::MemoryQuery,
+            49 => Self::MemoryStats,
+            _ => Self::MemoryDiscard,
         })
     }
 
@@ -248,6 +260,9 @@ impl Syscall {
             Self::ProcessSetNativeRange => "process_set_native_range",
             Self::ThreadGetFsBase => "thread_get_fs_base",
             Self::CpuCount => "cpu_count",
+            Self::MemoryQuery => "memory_query",
+            Self::MemoryStats => "memory_stats",
+            Self::MemoryDiscard => "memory_discard",
         }
     }
 }

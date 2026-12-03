@@ -180,6 +180,12 @@ fn dispatch(syscall: Syscall, args: &Args, frame: &mut TrapFrame) -> Result<i64,
         Syscall::FutexWake => crate::sync::futex::wake(args.a0, args.a1 as u32),
         Syscall::MemoryUnmapRange => sys_memory_unmap_range(args),
         Syscall::MemoryProtectRange => sys_memory_protect_range(args),
+        Syscall::MemoryDiscard => {
+            let process = current()?;
+            let space = resolve_space(&process, args.a0)?;
+            space.discard_range(args.a1, args.a2).map_err(|_| Error::InvalidArgument)?;
+            Ok(0)
+        }
         Syscall::ProcessKill => sys_process_kill(args),
         Syscall::ClockRealtime => Ok(time::realtime_ns() as i64),
         Syscall::Entropy => sys_entropy(args),
@@ -212,6 +218,14 @@ fn dispatch(syscall: Syscall, args: &Args, frame: &mut TrapFrame) -> Result<i64,
             Ok(0)
         }
         Syscall::CpuCount => Ok(sched::online_cpus() as i64),
+        Syscall::MemoryQuery => sys_memory_query(args),
+        Syscall::MemoryStats => {
+            // How much memory the machine has is no secret: every program
+            // that sizes a cache asks.
+            let stats = crate::mm::phys::stats();
+            let pages = if args.a0 == 0 { stats.managed_pages } else { stats.free_pages };
+            Ok((pages * 4096) as i64)
+        }
         Syscall::ThreadGetFsBase => Ok(sched::current_thread().ok_or(Error::BadState)?.fs_base() as i64),
         Syscall::ThreadSetAltStack => {
             let (base, size) = (args.a0, args.a1);
@@ -719,6 +733,16 @@ fn sys_memory_protect_range(args: &Args) -> Result<i64, Error> {
         _ => Error::InvalidArgument,
     })?;
     Ok(0)
+}
+
+/// `memory_query(space, address) -> flags`
+///
+/// The `MapFlags` bits of the region covering `address`, or `NotFound`.
+/// Reveals nothing the caller could not learn by touching the address.
+fn sys_memory_query(args: &Args) -> Result<i64, Error> {
+    let process = current()?;
+    let space = resolve_space(&process, args.a0)?;
+    space.region_at(args.a1).map(|region| region.flags.0 as i64).ok_or(Error::NotFound)
 }
 
 /// `entropy(buf_ptr, len) -> bytes`

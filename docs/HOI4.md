@@ -236,7 +236,31 @@ to M4, where Wayland needs them.
 Proof: the kernel self-tests on 4 CPUs; a test that runs 64 threads across
 them; a program that maps and touches 6 GiB.
 
-### M4. Wayland
+### M4. Wayland -- in progress
+
+Done so far: in-process `AF_UNIX` sockets with descriptor passing
+(`unix.rs`), `memfd_create`, `epoll`, `eventfd`, and the compositor
+(`wl.rs`) with every interface below. Input runs end to end: the kernel
+grants the PS/2 mouse to the display broker, which decodes its packets into
+`POINTER_MOTION`/`POINTER_BUTTON` events for the surface in front (and puts
+the pointer position in `FOCUS_IN`); `wl` turns key events into
+`wl_keyboard.key` with Linux key codes and xkb modifier masks, pointer
+events into `wl_pointer` motion and buttons, sends `enter`/`leave` with
+focus, and draws the cursor surface the client sets over its frames,
+saving the pixels under it so it moves without a new frame. `make
+test-linux` runs `wlshm` (a `libwayland-client` program built on the host)
+for 600 frames, then again with QEMU typing keys and moving and clicking the
+mouse, and checks the events the client printed and the cursor in a
+screenshot. Left: a scroll wheel (IntelliMouse packets) for the game's map
+zoom, key repeat, Caps Lock in the modifier state, and the proof below with
+Debian's programs.
+
+M4 also found and fixed an SMP race in the scheduler: a thread woken on
+one CPU while it was still switching away on another was queued twice --
+by `schedule`, which saw it `Ready`, and by the waker -- so two CPUs could
+run it on one kernel stack (a double fault in roughly one `make test-gcc`
+in fifteen). Now only the waker queues it, and a thread woken by an
+interrupt on its own CPU before it reached `schedule` simply keeps running.
 
 * `AF_UNIX` stream sockets with `SCM_RIGHTS`, inside one process.
 * `wl`: the in-process compositor -- `wl_display`, `wl_registry`,
@@ -252,7 +276,17 @@ Proof (`make test-wayland`): Debian's `weston-simple-shm` and an SDL2
 program in software rendering, checked by screenshot as `test-video` checks
 its picture.
 
-### M5. OpenGL
+### M5. OpenGL -- done
+
+`make test-gl` runs `eglgl` (built on the host): EGL on Wayland, a desktop
+OpenGL 4.5 context from glvnd and Mesa's llvmpipe, a rotating triangle
+swapped through `wl_shm` at about 33 frames a second at 1024x768, and the
+middle pixel checked. What it took: a real `mincore` (Mesa probes pointers
+with it; a new `memory_query` syscall says whether a page is mapped), and
+the glvnd/Mesa libraries, `50_mesa.json`, `drirc` and the xkb data in the
+Linux root (`build-linux-root.sh --gl`). The plan below is what was
+written before; the screenshot test stands in for `eglgears_wayland`.
+
 
 * Mesa (llvmpipe), `libglvnd` (`libOpenGL`, `libGLX`, `libEGL`), `libGLU`,
   `libLLVM` and their dependencies, from Debian.
@@ -272,7 +306,48 @@ screenshot, plus a frame rate printed to the log.
 Proof (`make test-sdl-audio`): SDL2's `loopwave`, checked with QEMU's wav
 backend as `test-audio` does.
 
-### M7. The game starts
+### M7. The game starts -- done
+
+The game reaches its main menu, and the menu answers the mouse.
+`scripts/build-hoi4-disk.sh` builds `build/hoi4-disk.img`, one 12 GB NodeFS
+disk with the system, the Linux root and the game at `/games/hoi4`. It
+takes 44 seconds. `scripts/run-hoi4.sh` boots it at 1280x800 and starts
+the game from the shell with `SDL_AUDIODRIVER=dummy` until M6. It takes
+screenshots, and the game reaches the menu in about three minutes. What
+the game needed, in the order it found them:
+
+* `/dev/urandom` and `/dev/random`. The game polled for `/dev/urandom` and
+  went no further.
+* `access` and `stat` on `/proc`, `/proc/self` and the other synthetic
+  paths. PhysFS checks `/proc` before it trusts `/proc/self/exe`.
+* A full `/proc/cpuinfo` (cores, siblings, flags from `cpuid`), and
+  `sysinfo` and `/proc/meminfo` with the machine's real memory (a new
+  `memory_stats` syscall).
+* inotify, as descriptors that never fire.
+* `MADV_DONTNEED` that really drops pages (a new `memory_discard`
+  syscall). glibc's arenas count on getting zeros back.
+* A lost wakeup in the scheduler: a wakeup that found its thread still
+  running set a flag the thread had already checked. Now the sleeper
+  publishes `Blocked` before it checks, and the waker publishes the flag
+  before it looks again.
+* Directory listings in pages. One `FS_LIST` reply for a 3000-file
+  directory was larger than a message can be. The reply was dropped and
+  the caller waited forever. The file service now answers in 60 KiB pages
+  (`path\0start`), and answers with an error when a reply cannot be sent.
+  Native clients still read only the first page.
+* An allocator that reuses large blocks. libnode's heap never reclaimed
+  anything over 64 KiB, so the file service ran out of memory part way
+  through loading. Then every read failed, which looked like heap
+  corruption and `CFileException`s in the game. The size classes now go
+  up to 16 MiB.
+
+Debugging aids that stay: `HOI4_ENV="LX_TRACE=1"` traces every syscall,
+with thread ids and paths. A fault or a `SIGABRT` prints the library and
+offset of the faulting instruction, and of the return addresses on the
+stack. `HOI4_CMD` runs something else in the game's place.
+
+The original plan:
+
 
 * The data disk: `build/hoi4.img`, built by `tools/nodefs` from the Steam
   directory (minus `libcef.so`, `browser/`, the launcher and the DLC
@@ -286,7 +361,35 @@ backend as `test-audio` does.
 Proof (`make test-hoi4`, needs the game installed on the host): the main
 menu, by screenshot, within a time limit.
 
-### M8. Playable
+### M8. Playable -- in progress
+
+A campaign starts and time passes. It was played as far as France and the
+United States in 1936, with the map, the units and the tooltips, driven
+with the mouse. Measured so far:
+
+* Rendering is the limit. On the campaign map llvmpipe draws about 4-6
+  frames a second at 1280x800 on 8 virtual CPUs, and at speed 1 the clock
+  moves about 11 game hours a minute. At speed 5 the simulation keeps up
+  (about 3 days a minute), so it is not the bottleneck.
+* The game's own settings matter most for software rendering: no MSAA, no
+  anisotropic filtering, the map below full resolution, and no bloom,
+  shadows, reflections, weather, trees or city sprawl. Together they made
+  it about 3.7 times faster. They are in the game's `settings.txt`.
+* Threads were not spread over the CPUs. Placement counted only queue
+  length, so a busy CPU with an empty queue looked idle, and every new
+  thread landed on CPU 0. With the running thread counted, and idle CPUs
+  stealing from the longest queue, 8 compute threads speed up 6.4 times
+  instead of 3.0.
+* A Linux syscall costs 1.1-1.5 µs. In play the game makes about 8,000 a
+  second (futex and `clock_gettime`), about 1% of one CPU, so a vDSO can
+  wait.
+* `LX_STATS=1` prints frames and the busiest syscalls every ten seconds.
+  `run-hoi4.sh` opens a QEMU window to play in when there is a desktop
+  session, and runs headless with `HEADLESS=1`.
+* Loading takes about 3 minutes, against 20-30 seconds for the same game on
+  the host. That is not explained yet.
+
+The plan:
 
 * Starting a campaign; time passing; saving and loading.
 * Speed: a vDSO for `clock_gettime`; fewer copies in `wl` (map the client's

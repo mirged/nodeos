@@ -29,6 +29,8 @@ extern crate alloc;
 mod errno;
 mod fs;
 mod linux;
+mod unix;
+mod wl;
 mod mm;
 mod net;
 mod relay;
@@ -67,6 +69,11 @@ mod nr {
     pub const RT_SIGSUSPEND: i64 = 130;
     pub const MINCORE: i64 = 27;
     pub const FLOCK: i64 = 73;
+    pub const UTIMENSAT: i64 = 280;
+    pub const INOTIFY_INIT: i64 = 253;
+    pub const INOTIFY_ADD_WATCH: i64 = 254;
+    pub const INOTIFY_RM_WATCH: i64 = 255;
+    pub const INOTIFY_INIT1: i64 = 294;
     pub const GETRESUID: i64 = 118;
     pub const GETRESGID: i64 = 120;
     pub const STATFS: i64 = 137;
@@ -85,6 +92,15 @@ mod nr {
     pub const SCHED_SETAFFINITY: i64 = 203;
     pub const SCHED_GETAFFINITY: i64 = 204;
     pub const FADVISE64: i64 = 221;
+    pub const FALLOCATE: i64 = 285;
+    pub const MEMFD_CREATE: i64 = 319;
+    pub const EPOLL_CREATE: i64 = 213;
+    pub const EPOLL_WAIT: i64 = 232;
+    pub const EPOLL_CTL: i64 = 233;
+    pub const EPOLL_PWAIT: i64 = 281;
+    pub const EVENTFD: i64 = 284;
+    pub const EVENTFD2: i64 = 290;
+    pub const EPOLL_CREATE1: i64 = 291;
     pub const IOCTL: i64 = 16;
     pub const PREAD64: i64 = 17;
     pub const PWRITE64: i64 = 18;
@@ -196,11 +212,58 @@ pub unsafe extern "C" fn __lx_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e:
     // starts again if every handler asked for SA_RESTART.
     loop {
         let slot = signal::enter();
+        if TRACE.load(Ordering::Relaxed) {
+            libnode::println!("lx: trace: [{}] {n} ({a:#x}, {b:#x}, {c:#x})", thread::gettid());
+        }
         // SAFETY: forwarded contract.
         let result = unsafe { dispatch(n, a, b, c, d, e, f) };
+        if TRACE.load(Ordering::Relaxed) {
+            libnode::println!("lx: trace: [{}] {n} -> {result}", thread::gettid());
+        }
         let restart = signal::leave(slot, result == -EINTR);
         if !(restart && restartable(n)) {
             return result;
+        }
+    }
+}
+
+/// Log every Linux syscall and its result (`LX_TRACE` in the environment).
+pub(crate) static TRACE: AtomicBool = AtomicBool::new(false);
+
+/// Count Linux syscalls and print the busiest every ten seconds
+/// (`LX_STATS`): what a program costs in calls, without a trace's slowdown.
+pub(crate) static STATS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) mod stats {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    const SLOTS: usize = 512;
+    static COUNTS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    static LAST: AtomicU64 = AtomicU64::new(0);
+
+    pub fn count(n: i64) {
+        if (0..SLOTS as i64).contains(&n) {
+            COUNTS[n as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        let now = libnode::clock_ns();
+        let last = LAST.load(Ordering::Relaxed);
+        if last == 0 {
+            LAST.store(now, Ordering::Relaxed);
+        } else if now.saturating_sub(last) >= 10_000_000_000 && LAST.compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            let mut top: alloc::vec::Vec<(u64, usize)> =
+                (0..SLOTS).map(|i| (COUNTS[i].swap(0, Ordering::Relaxed), i)).filter(|(c, _)| *c > 0).collect();
+            top.sort_unstable_by(|a, b| b.cmp(a));
+            let total: u64 = top.iter().map(|(c, _)| c).sum();
+            let frames = crate::wl::PRESENTS.swap(0, Ordering::Relaxed);
+            let mut line = alloc::format!(
+                "lx: stats: {} frames/s, {} syscalls/s:",
+                frames as f64 * 1e9 / (now - last) as f64,
+                total * 1_000_000_000 / (now - last)
+            );
+            for (c, n) in top.iter().take(8) {
+                line.push_str(&alloc::format!(" {n}={}", c * 1_000_000_000 / (now - last)));
+            }
+            libnode::println!("{line}");
         }
     }
 }
@@ -260,6 +323,7 @@ pub(crate) unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f:
 
             // Sockets. The work is in `net`, over the network service; these
             // arms only unpack the Linux argument order.
+            nr::SOCKET if a == 1 => fs::unix_socket(b as i32),
             nr::SOCKET => net::open(a as i32, b as i32, c as i32, d as i32),
             nr::CONNECT => fs::connect_socket(a as i32, b as *const u8, c as u32),
             nr::SENDTO => {
@@ -269,7 +333,7 @@ pub(crate) unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f:
                 fs::recvfrom(a as i32, b as *mut u8, c as usize, e as *mut u8, f as *mut u32)
             }
             nr::SENDMSG => fs::sendmsg(a as i32, b as *const u8),
-            nr::RECVMSG => fs::recvmsg(a as i32, b as *mut u8),
+            nr::RECVMSG => fs::recvmsg(a as i32, b as *mut u8, c as i32),
             nr::SHUTDOWN => fs::shutdown_socket(a as i32, b as i32),
             nr::BIND => fs::bind_socket(a as i32, b as *const u8, c as u32),
             nr::LISTEN => fs::listen_socket(a as i32),
@@ -280,14 +344,24 @@ pub(crate) unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f:
             // Nothing listens: there is no way to accept a connection, and no
             // program in this tree asks to.
             nr::ACCEPT | nr::ACCEPT4 => -ENOSYS,
+            nr::SOCKETPAIR if a == 1 => fs::socketpair(d as *mut i32),
             nr::SOCKETPAIR => -EOPNOTSUPP,
+            nr::MEMFD_CREATE => fs::memfd_create(),
+            nr::EPOLL_CREATE | nr::EPOLL_CREATE1 => fs::epoll_create(),
+            nr::EPOLL_CTL => fs::epoll_ctl(a as i32, b as i32, c as i32, d as *const u8),
+            // The signal mask of epoll_pwait is not applied: signals run
+            // on the way out of liblx regardless (signal.rs).
+            nr::EPOLL_WAIT | nr::EPOLL_PWAIT => fs::epoll_wait(a as i32, b as *mut u8, c as i32, d as i32),
+            nr::EVENTFD => fs::eventfd(a as u32, 0),
+            nr::EVENTFD2 => fs::eventfd(a as u32, b as i32),
+            nr::FALLOCATE => fs::fallocate(a as i32, c as u64, d as u64),
 
             nr::MMAP => mm::mmap(a as u64, b as u64, c as i32, d as i32, e as i32, f as u64),
             nr::MUNMAP => mm::munmap(a as u64, b as u64),
             nr::MREMAP => -ENOMEM, // mallocng falls back to malloc + copy
             nr::BRK => 0,          // and to mmap, permanently, on the first refusal
             nr::MPROTECT => mm::mprotect(a as u64, b as u64, c as i32),
-            nr::MADVISE => 0,
+            nr::MADVISE => mm::madvise(a as u64, b as u64, c as i32),
 
             nr::ARCH_PRCTL => arch_prctl(a as i32, b as u64),
             nr::SET_TID_ADDRESS => thread::set_tid_address(a as u64),
@@ -317,7 +391,20 @@ pub(crate) unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f:
             }
             // Advice and locks with one process on the file: nothing to do.
             nr::FADVISE64 | nr::FLOCK | nr::MLOCK | nr::MUNLOCK => 0,
-            nr::MINCORE => mincore(b as u64, c as *mut u8),
+            // File times are not kept: setting them changes nothing anyone reads.
+            nr::UTIMENSAT => 0,
+            // inotify: nothing changes a file behind a program's back that
+            // anyone would report, so an inotify descriptor is one that
+            // never becomes readable (an eventfd at zero), and watches are
+            // numbers.
+            nr::INOTIFY_INIT => fs::eventfd(0, 0),
+            nr::INOTIFY_INIT1 => fs::eventfd(0, a as i32 & 0o4000),
+            nr::INOTIFY_ADD_WATCH => {
+                static WATCHES: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(1);
+                WATCHES.fetch_add(1, Ordering::Relaxed)
+            }
+            nr::INOTIFY_RM_WATCH => 0,
+            nr::MINCORE => mincore(a as u64, b as u64, c as *mut u8),
             nr::GETRESUID | nr::GETRESGID => {
                 for p in [a, b, c] {
                     if !p.is_null_ptr() {
@@ -576,10 +663,24 @@ unsafe fn sched_getaffinity(size: usize, mask: *mut u8) -> i64 {
 
 /// `mincore`: every page reads as resident (they fault in on demand, which
 /// a caller deciding whether to prefetch cannot tell from resident).
-unsafe fn mincore(len: u64, vec: *mut u8) -> i64 {
-    let pages = len.div_ceil(4096) as usize;
+/// `mincore`: every mapped page counts as resident (pages are committed
+/// when touched, and nothing is ever swapped). A page with no mapping is
+/// `ENOMEM`, as on Linux -- Mesa asks this to tell a pointer from a small
+/// integer.
+unsafe fn mincore(addr: u64, len: u64, vec: *mut u8) -> i64 {
+    if addr % 4096 != 0 {
+        return -EINVAL;
+    }
+    let pages = len.div_ceil(4096);
+    for page in 0..pages {
+        // SAFETY: scalar arguments.
+        let raw = unsafe { libnode::sys::syscall2(nodeos_abi::Syscall::MemoryQuery, 0, addr + page * 4096) };
+        if libnode::sys::status(raw).is_err() {
+            return -ENOMEM;
+        }
+    }
     // SAFETY: the Linux contract: one byte per page.
-    unsafe { core::ptr::write_bytes(vec, 1, pages) };
+    unsafe { core::ptr::write_bytes(vec, 1, pages as usize) };
     0
 }
 
@@ -602,14 +703,20 @@ fn kill(pid: i32, signal: i32) -> i64 {
 /// reports. NodeOS does not tell a process how much memory the machine has,
 /// and what matters is the process's own envelope anyway, so this reports a
 /// modest fixed machine: 512 MiB, half of it free, no swap.
+/// The machine's memory in bytes: 0 all of it, 1 what is free.
+pub(crate) fn memory_stat(which: u64) -> u64 {
+    // SAFETY: scalar argument.
+    let raw = unsafe { libnode::sys::syscall1(nodeos_abi::Syscall::MemoryStats, which) };
+    libnode::sys::status(raw).map_or(512 << 20, |bytes| bytes as u64)
+}
+
 unsafe fn sysinfo(out: *mut u8) -> i64 {
-    const MIB: u64 = 1024 * 1024;
     // SAFETY: the Linux contract: `out` points at a 112-byte `struct sysinfo`.
     unsafe {
         core::ptr::write_bytes(out, 0, 112);
         (out as *mut i64).write((libnode::clock_ns() / 1_000_000_000) as i64); // uptime
-        (out.add(32) as *mut u64).write(512 * MIB); // totalram
-        (out.add(40) as *mut u64).write(256 * MIB); // freeram
+        (out.add(32) as *mut u64).write(memory_stat(0)); // totalram
+        (out.add(40) as *mut u64).write(memory_stat(1)); // freeram
         (out.add(80) as *mut u16).write(1); // procs
         (out.add(104) as *mut u32).write(1); // mem_unit
     }

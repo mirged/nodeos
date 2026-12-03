@@ -73,13 +73,16 @@ global_asm!(
        mode; GRUB substitutes the closest mode it can set (via VBE on
        BIOS, or via GOP if GRUB itself was booted through UEFI) and
        reports the actual geometry in the matching Multiboot2 info tag
-       (parsed by `crate::boot::multiboot2::BootInfo::framebuffer`).      */
+       (parsed by `crate::boot::multiboot2::BootInfo::framebuffer`).
+       No preferred size: GRUB would write one into `gfxpayload` over the
+       mode grub.cfg sets, and the boot entries choose (1024x768, or
+       1280x800 for Hearts of Iron IV).                                   */
     .balign 8
     .short  5
     .short  0
     .long   20
-    .long   1024                                     /* width            */
-    .long   768                                      /* height           */
+    .long   0                                        /* width            */
+    .long   0                                        /* height           */
     .long   32                                       /* depth (bpp)      */
 
     /* Tag 0: end of tags. */

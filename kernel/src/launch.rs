@@ -41,8 +41,7 @@ pub struct BootDevices {
     pub framebuffer: Option<Arc<Device>>,
     /// The PS/2 keyboard. Granted to `"display"` at index 1.
     pub keyboard: Arc<Device>,
-    /// Kernel mouse device, reserved for driver tests. The shell boot does
-    /// not grant this capability to any userspace service.
+    /// The PS/2 mouse. Granted to `"display"` at index 2.
     pub pointer: Arc<Device>,
     /// The AC'97 audio controller, if the machine has one. Granted to
     /// `"audio"`, which is the only process that ever touches it.
@@ -258,13 +257,15 @@ pub unsafe fn launch_boot_modules(boot_info: &BootInfo, devices: &BootDevices) -
         // depend on another module already being launched -- which only the
         // caller can know.
         let extra_handles = match name {
-            // The display broker is the one holder of the screen and the keyboard.
+            // The display broker is the one holder of the screen, the keyboard
+            // and the mouse.
             // Every other program that draws gets a channel to it instead,
             // below.
             "display" => match &devices.framebuffer {
                 Some(framebuffer) => alloc::vec![
                     Handle::root(framebuffer.clone(), framebuffer.default_rights()),
                     Handle::root(devices.keyboard.clone(), devices.keyboard.default_rights()),
+                    Handle::root(devices.pointer.clone(), devices.pointer.default_rights()),
                 ],
                 None => {
                     crate::warn!("display broker launched with no framebuffer to drive");

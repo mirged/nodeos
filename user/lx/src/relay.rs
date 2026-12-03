@@ -145,7 +145,11 @@ pub fn wait_items() -> Vec<(HandleValue, Signals)> {
 pub fn wait(deadline_ns: u64) -> bool {
     let items = wait_items();
     if items.is_empty() {
-        return false;
+        // Nothing to wait on but another thread of this program (a Unix
+        // socket's other end): look again in a millisecond.
+        let now = libnode::clock_ns();
+        let until = if deadline_ns == 0 { now + 1_000_000 } else { deadline_ns.min(now + 1_000_000) };
+        return !crate::sleep_until(until);
     }
     matches!(libnode::wait::wait_any(&items, deadline_ns), Err(Error::Interrupted))
 }
