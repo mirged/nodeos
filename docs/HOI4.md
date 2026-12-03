@@ -7,6 +7,12 @@ point: everything it needs -- glibc, dynamic linking, C++, dozens of threads,
 OpenGL, a window system, sound, gigabytes of memory and data -- is something
 the rest of the system will want too.
 
+**Status:** the game reaches its main menu and plays a campaign, slowly
+(4-6 frames a second on 8 virtual CPUs, in Mesa's software renderer). M0-M3,
+M5 and M7 are done; M4 (Wayland) lacks the scroll wheel and key repeat; M6
+(sound) is not started; M8 (playable) is in progress. To run it, see
+`scripts/run-hoi4.sh` and §5, M7.
+
 This plan extends the phases of [MUSL.md](MUSL.md) §7. Each milestone ends in
 a `make test-*` target, like the rest of the tree.
 

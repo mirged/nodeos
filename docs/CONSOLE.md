@@ -3,7 +3,9 @@
 The boot path is `display -> console -> shell`. `display` owns the framebuffer
 and PS/2 keyboard. It grants full-screen shared-memory surfaces to console and
 explicitly launched applications. It contains no layout, window decoration,
-mouse input, desktop, taskbar or launcher UI. The `WM_*` names in the wire ABI
+desktop, taskbar or launcher UI. It also owns the PS/2 mouse, whose motion
+and buttons go to the full-screen surface in front (a Linux program's
+Wayland pointer, through liblx); the console itself ignores the mouse. The `WM_*` names in the wire ABI
 are retained for existing applications; they now describe full-screen surfaces.
 
 Only the active surface's damage is copied to the framebuffer. Commits from

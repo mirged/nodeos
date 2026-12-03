@@ -6,6 +6,7 @@
 │   ├── boot/               the boot set: init, fs, console, display, audio, net, shell
 │   ├── commands/           one .nxf per command the shell runs by name ($PATH)
 │   ├── packages/<name>/    software made of more than one file: gcc/, doom/
+│   ├── linux/              a Linux root for unmodified Linux binaries (only on disks that need one)
 │   └── docs/               this documentation
 ├── home/                   your files. $HOME, and where the shell starts.
 │   ├── examples/           sample sources: hello.c, hello.lua, sieve.c, ...
@@ -99,6 +100,16 @@ the disk are lower case because NodeFS compares them ignoring case
   The few Linux paths they expect, `/etc/resolv.conf` and `/etc/hosts`, are
   answered inside liblx from the network service and never touch the disk,
   so there is no `/etc`.
+* **Unmodified Linux binaries** (glibc's) need a Linux file system: the
+  dynamic linker at `/lib64`, libraries under `/usr/lib`, data under
+  `/usr/share`. They get one without the root having it: liblx maps `/lib`,
+  `/lib64`, `/usr` and `/etc` to `/system/linux`, inside the program only.
+  The disks for `make test-linux` and `make test-gl` carry such a root,
+  copied from the build host by `scripts/build-linux-root.sh`; the ordinary
+  disk does not.
+* **Hearts of Iron IV** gets its own disk (`scripts/build-hoi4-disk.sh`),
+  with a fifth directory at the root, `/games/hoi4`, holding the game. That
+  disk is for running the game, not a model for the system's layout.
 * **GCC** writes its temporaries to `/tmp`, and `make test-gcc` builds in
   `/tmp` from sources in `/home/examples`.
 * **The tests** write only under `/tmp`. The shell's `fstest` drives

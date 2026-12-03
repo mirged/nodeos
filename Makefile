@@ -82,7 +82,7 @@ QEMU_FLAGS   := -machine q35 -cpu $(QEMU_CPU) -smp $(QEMU_SMP) -m $(QEMU_MEM) \
                 -drive file=$(DISK),if=virtio,format=raw
 
 .PHONY: all build kernel tools user modules iso disk run debug sysroot lx lx-apps curl kirc gcc demo-video \
-        test test-fs test-apps test-video test-cc test-edit test-audio test-shell test-shell-parser test-fat-read test-terminal test-doom-libc test-lua test-linux \
+        test test-fs test-apps test-video test-cc test-edit test-audio test-shell test-shell-parser test-fat-read test-terminal test-doom-libc test-lua test-linux test-gl \
         test-net test-curl test-kirc test-gcc \
         test-shell-features test-editor test-nodefs stress test-stress \
         fmt clippy clean help
@@ -473,6 +473,7 @@ help:
 	  '  make test-cc       Compile and run a C program with cc' \
 	  '  make test-lua      Run Lua 5.4 and a C program built against musl' \
 	  '  make test-linux    Run unmodified Linux binaries (static and dynamic glibc, C++, Go)' \
+	  '  make test-gl       Draw with OpenGL (Mesa llvmpipe) on Wayland and check the picture' \
 	  '  make lx-apps       Build the Linux programs (musl + liblx) into build/lx' \
 	  '  make curl          Build curl from upstream source into build/lx' \
 	  '  make kirc          Build kirc from upstream source into build/lx' \

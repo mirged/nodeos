@@ -64,7 +64,8 @@ make kernel     # just the kernel ELF
 make user       # just the userspace programs
 make modules    # pack userspace programs into NXF images
 make iso        # build the interactive ISO, build/nodeos.iso
-make disk       # build the FAT disk, build/disk.img
+make disk       # build the disk (NodeFS; DISK_FORMAT=fat for FAT), build/disk.img
+make lx-apps    # musl, liblx, the `linux` loader and Lua, for Linux programs
 make debug      # boot and wait for gdb on :1234
 make test       # headless self-tests
 make clean
@@ -80,7 +81,14 @@ of=/dev/sdX bs=4M status=progress oflag=sync` (replace `/dev/sdX` with the
 device, not a partition). This erases the selected drive.
 
 `make help` lists the rest; everything past `make`/`make run` is a debug or CI
-target.
+target. Tests that boot QEMU take `DISK=build/disk-test.img`, so they can run
+while `make run` holds the ordinary disk.
+
+Some pieces are built by scripts rather than the Makefile, because they
+download or copy large things: `scripts/build-gcc.sh` (GCC and binutils for
+NodeOS), `scripts/build-linux-root.sh` (a Linux root from the host's
+libraries), and for Hearts of Iron IV `scripts/build-goldberg.sh`,
+`scripts/build-hoi4-disk.sh` and `scripts/run-hoi4.sh` (docs/HOI4.md).
 
 ## Three cargo workspaces, on purpose
 

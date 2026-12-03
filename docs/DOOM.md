@@ -13,7 +13,7 @@ shim reconstructs the make/break stream Doom expects. Audio goes to the mixer.
 Doom renders 320x200 and scales by whole pixels to fit the full-screen surface.
 The C sources are built with host GCC and a small libc. WAD reads use the mapped
 file; configuration and savegame streams remain in process-local RAM and are
-lost on exit. The port does not yet persist those streams to the FAT disk.
+lost on exit. The port does not yet persist those streams to the disk.
 The kernel saves x87/SSE state on every transition from userspace, including
 programs whose own sources contain no explicit floating-point arithmetic.
 

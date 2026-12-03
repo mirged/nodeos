@@ -70,11 +70,12 @@ Process   AddressSpace   Vmo      Channel   Thread
 Timer     Irq            Device   Namespace   Job
 ```
 
-That is the complete list of kernel object types, and the syscall surface is 47
+That is the complete list of kernel object types, and the syscall surface is 50
 entry points (`abi/src/syscall.rs`), the last few of them -- futexes,
-page-range `unmap`/`protect`, `process_kill`, the wall clock, random bytes and
-upcalls into a thread's own runtime -- mechanisms a C runtime's threads and memory allocator are built on
-(docs/MUSL.md, §3). There is no `open`, `read`, `write`, `socket`, `ioctl`,
+page-range `unmap`/`protect`, `process_kill`, the wall clock, random bytes,
+upcalls into a thread's own runtime, the CPU count, and querying and
+discarding memory -- mechanisms a C runtime's threads and memory allocator are
+built on (docs/MUSL.md, §3; docs/HOI4.md). There is no `open`, `read`, `write`, `socket`, `ioctl`,
 `signal`, `fork` or `errno`.
 
 Filesystems, networking, terminals, device drivers and graphics are **userspace
@@ -283,10 +284,12 @@ a strictly narrower view.
 Honesty about the boundary is part of the design document.
 
 * **SMP is basic.** Application processors are started from the ACPI MADT
-  (`arch/x86_64/smp.rs`) and run the scheduler; QEMU boots four. A thread
-  is placed on the least busy CPU when it becomes runnable, but idle CPUs
-  do not steal work from busy ones, and TLB shootdowns flush the whole TLB
-  of every other CPU rather than the pages that changed.
+  (`arch/x86_64/smp.rs`) and run the scheduler; QEMU boots four, and the
+  game runs on eight. A thread is placed on the least loaded CPU when it
+  becomes runnable, counting the thread each CPU is running, and a CPU with
+  nothing to run takes a thread from the longest queue. There is no
+  periodic rebalancing, and TLB shootdowns flush the whole TLB of every
+  other CPU rather than the pages that changed.
 * **Symbolic relocation.** The NXF loader applies `RELATIVE` relocations.
   `ABSOLUTE64` and `PC_RELATIVE32` need an export table from a dependency, and
   the loader refuses them rather than writing a plausible wrong address.

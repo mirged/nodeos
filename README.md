@@ -37,25 +37,28 @@ and the whole thing runs in QEMU today.
 | Processes, threads, per-thread kernel stacks with guard pages | working |
 | Modular scheduler: real-time / interactive / normal / background | working |
 | Typed IPC channels, capability transfer, backpressure, call/reply | working |
-| 47-syscall ABI over `SYSCALL`/`iretq`, validated user pointers | working |
+| 50-syscall ABI over `SYSCALL`/`iretq`, validated user pointers | working |
 | NXF executable format, loader, and host packer | working |
 | Userspace runtime (`libnode`) and `init` running in ring 3 | working |
 | Per-process resource namespaces (kernel object + launcher policy) | partial |
 | User x87/SSE state preserved across every entry from ring 3 | working |
 | `Device` capability: boot framebuffer + PS/2 keyboard + PS/2 mouse | working |
-| Full-screen display/input broker; no desktop, windows or mouse UI | working |
+| Full-screen display/input broker; no desktop or windows; the mouse goes to full-screen programs | working |
 | Text console, cursor, 512-line scrollback and command shell | working |
 | Doom as an explicitly launched full-screen program (`docs/DOOM.md`) | working |
 | Linux programs: musl over an in-process Linux personality (`docs/MUSL.md`) | working: Lua 5.4, pthreads |
 | Rust programs using the standard library, via `scripts/lx-cargo` | working: threads, sync, fs, process |
 | Futexes, page-granular `munmap`/`mprotect`, `process_kill`, RTC wall clock, kernel RNG | working |
 | Signals: upcalls into userspace, preemption of user code, Ctrl+C as `SIGINT` | working |
-| SMP: application processors started from the ACPI MADT (QEMU boots 4) | working |
+| SMP: application processors from the ACPI MADT; per-CPU run queues, idle CPUs steal work | working |
 | RAM above 4 GiB; AVX state saved with `xsave` | working |
 | Unmodified Linux binaries, typed by path at the shell (glibc root at `/system/linux`) | working: static and dynamic glibc, C++, Debian `ls`/`sort`/`sha256sum` |
 | Networking: e1000, ARP/IPv4/TCP/UDP, DHCP, socket service (`docs/NET.md`) | working |
 | Linux sockets and name resolution through liblx | working: curl 8.11, kirc 1.2 |
 | GCC 14.2 and binutils 2.43 running on NodeOS (`docs/GCC.md`) | working: C |
+| Wayland for Linux programs: a compositor inside liblx, AF_UNIX sockets with descriptor passing | working: SDL2, keyboard and pointer |
+| OpenGL and EGL in software (Mesa llvmpipe) | working: desktop GL 4.5 |
+| Hearts of Iron IV, the unmodified Linux build (`docs/HOI4.md`) | menu and campaign playable, slowly (4-6 fps) |
 | NodeFS: copy-on-write, checksummed, crash-consistent disk (`docs/FILESYSTEM.md`) | working; FAT still mounts |
 | Userspace services (ramfs, devmgr) | in progress |
 
@@ -85,6 +88,8 @@ make test-apps    # run the console apps from the shell
 make test-cc      # compile and run a C program
 make test-edit    # edit and save a file
 make test-lua     # build Lua 5.4 against musl and run it
+make test-linux   # run unmodified Linux binaries: glibc static and dynamic, C++, Go, Wayland
+make test-gl      # draw with OpenGL (Mesa llvmpipe) on Wayland and check the picture
 make test-net     # DHCP, a TCP fetch and a DNS lookup through the stack
 make test-curl    # build curl and fetch from the host and the internet
 make test-gcc     # build GCC for NodeOS, then compile and run C programs with it
@@ -278,7 +283,9 @@ instruction (`user/lx/musl/`). Those now call `__lx_syscall`, and liblx
 program was given: descriptors 0-2 are the console, `open` is the filesystem
 channel, and `mmap` is memory objects. `scripts/lx-cc` is the compiler driver,
 for use as `$(CC)`. [`docs/MUSL.md`](docs/MUSL.md) has the design, what works,
-and what is still to do: threads, `fork`/`exec` and signals.
+and what is still to do. Threads, futexes and signals work, and so do
+unmodified glibc binaries (static and dynamic, from a Linux root copied from
+the build host to `/system/linux`); `make test-linux` runs them.
 `make curl` builds curl 8.11.1 the same way -- it is the largest Linux program
 that runs here -- and sockets are what it needed (see [Networking](#networking)).
 `make kirc` builds kirc 1.2.2, an IRC client that needs more than sockets: it
@@ -327,6 +334,24 @@ address the service learned by DHCP.
 protocol, how liblx turns it into Linux system calls, what is missing (listening
 sockets, IPv6, TLS) and what each of those would cost.
 
+## Hearts of Iron IV
+
+The largest Linux program NodeOS runs is a commercial game: the unmodified
+Linux build of Hearts of Iron IV, with its own glibc, SDL2 and OpenGL, on a
+Wayland compositor inside liblx and Mesa's software renderer. It reaches the
+main menu in about three minutes, and a campaign starts and plays, at 4-6
+frames a second on 8 virtual CPUs. You need your own copy of the game:
+
+```sh
+scripts/build-goldberg.sh   # the Steam API without the Steam client
+make build/nodeos.iso
+scripts/build-hoi4-disk.sh  # copies the game from your Steam library
+scripts/run-hoi4.sh         # opens a QEMU window to play in
+```
+
+[`docs/HOI4.md`](docs/HOI4.md) is the plan and the record: each milestone,
+what the game needed from the kernel and liblx, and where the time goes.
+
 ## The C compiler
 
 The compiler is a real one -- tokenizer, recursive-descent parser, type-aware
@@ -342,7 +367,11 @@ module comments, not hidden.
 kernel/     the microkernel
 abi/        the kernel/userspace contract: syscalls, errors, NXF, protocols
 user/       libnode (the userspace runtime) and userspace programs
-tools/      nxfpack, the ELF -> NXF packager
+user/lx/    liblx, the Linux personality: syscalls, sockets, Wayland
+nodefs/     the NodeFS on-disk format, shared by the fs service and tools
+tools/      nxfpack (ELF -> NXF), nodefs, syscall-census, wl-headless
+scripts/    builds of upstream programs, disk images and the QEMU tests
+tests/      the hostile-userspace stress cases
 grub/       boot loader configuration
 docs/       design documents
 ```
@@ -363,9 +392,17 @@ docs/       design documents
   needs for it.
 * [`docs/NET.md`](docs/NET.md) -- the network: smoltcp over the e1000 driver, the
   socket service, liblx's Linux sockets, and what networking cannot do yet.
+* [`docs/FILESYSTEM.md`](docs/FILESYSTEM.md) -- NodeFS: copy-on-write,
+  checksums, and how it survives a crash.
+* [`docs/LAYOUT.md`](docs/LAYOUT.md) -- where things live on the disk.
+* [`docs/GCC.md`](docs/GCC.md) -- building GCC and binutils for NodeOS, and
+  running them there.
+* [`docs/HOI4.md`](docs/HOI4.md) -- running Hearts of Iron IV: the milestones,
+  what each one needed, and the measurements.
 
 ## Licence
 
 NodeOS is released under the [MIT License](LICENSE). The Doom port in
-`user/doom/csrc/` is GPL-2.0-or-later, and other third-party files keep their
-own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+`user/doom/csrc/` is GPL-2.0-or-later, and other third-party files and
+the programs the build downloads or copies from the host keep their own
+licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

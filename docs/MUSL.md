@@ -36,6 +36,8 @@ QEMU.
 | K8: `clock_realtime` (CMOS RTC at boot), `entropy` (ChaCha20 seeded from RDSEED/RDRAND and TSC jitter) (syscalls 38, 39) | `kernel/src/time.rs`, `kernel/src/entropy.rs` | done |
 | Sockets: AF_INET TCP/UDP through the network service (`docs/NET.md`) | `user/lx/src/net.rs`, `user/net/` | done: curl 8.11 over HTTP |
 | Raw-mode terminal input and line-editor escape sequences | `user/lx/src/fs.rs`, `user/libdraw/src/text.rs` | done: kirc 1.2.2 talks IRC over the network |
+| AF_UNIX stream sockets with `SCM_RIGHTS`, and a Wayland compositor in liblx | `user/lx/src/unix.rs`, `user/lx/src/wl.rs` | done: SDL2 and Mesa's EGL (`make test-linux`, `make test-gl`) |
+| What a large glibc program asks of the system: `mincore`, `MADV_DONTNEED`, `/proc/cpuinfo` and `/proc/meminfo`, `/dev/urandom`, `inotify` (never fires) | `user/lx/src/`, syscalls 47-50 | done: Hearts of Iron IV runs (docs/HOI4.md) |
 
 What liblx answers today: `read`, `write`, `readv`, `writev`, `pread64` and
 `pwrite64`; `open`, `openat`, `close`, `lseek` and `ftruncate`; `stat`, `fstat`,
@@ -357,7 +359,7 @@ liblx owns the descriptor table. Each slot holds an object:
 | --- | --- | --- |
 | `Tty` | console channel | line discipline and termios live in liblx (below) |
 | `File` | fs channel + node id + offset | the offset is client-side, as `FS_READ` takes one |
-| `Dir` | fs channel + path + cursor | `getdents64` from `FS_LIST`, cached |
+| `Dir` | fs channel + path + cursor | `getdents64` from `FS_LIST`, a page of up to 60 KiB at a time |
 | `Pipe` | a channel pair carrying byte messages | readable and writable signals come from the kernel |
 | `Null` | none | `/dev/null`, `/dev/zero` |
 
@@ -493,8 +495,8 @@ With K1 and K2:
 * `futex` maps directly onto K2. Only `FUTEX_WAIT`, `FUTEX_WAKE` and their
   `_PRIVATE` variants are needed. `FUTEX_REQUEUE` can be emulated as a wake of
   all waiters, which is correct but has a thundering-herd cost.
-* `sched_yield` becomes `yield`, and `sched_getaffinity` reports one CPU until
-  SMP is on.
+* `sched_yield` becomes `yield`, and `sched_getaffinity` reports every CPU
+  the kernel runs (`cpu_count`, syscall 47).
 
 ### 4.5 Signals
 
