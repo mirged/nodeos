@@ -116,6 +116,31 @@ pub const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
 pub const MSR_APIC_BASE: u32 = 0x0000_001B;
 /// `IA32_TSC_DEADLINE`
 pub const MSR_TSC_DEADLINE: u32 = 0x0000_06E0;
+/// Page attribute table.
+pub const MSR_PAT: u32 = 0x0000_0277;
+
+/// The page attribute table every CPU runs with: the power-on default, except
+/// entries 1 and 5 (PWT set, PCD clear) are write-combining instead of
+/// write-through. Nothing in the kernel maps write-through memory, and WC is
+/// what a framebuffer wants -- see `MapFlags::WRITE_COMBINE`.
+///
+/// Entries: 0 WB, 1 WC, 2 UC-, 3 UC, 4 WB, 5 WC, 6 UC-, 7 UC.
+const PAT_VALUE: u64 = 0x0007_0106_0007_0106;
+
+/// Program the page attribute table. Every CPU must run this, with the same
+/// value, before it uses a write-combining mapping: two CPUs disagreeing about
+/// a page's memory type is undefined behaviour in the architecture's terms.
+///
+/// # Safety
+/// Once per CPU, during bring-up, before any PWT-only mapping exists.
+pub unsafe fn init_pat() {
+    let (_, _, _, edx) = cpuid(1, 0);
+    if edx & (1 << 16) == 0 {
+        return;
+    }
+    // SAFETY: CPUID says the MSR exists; the caller upholds the rest.
+    unsafe { wrmsr(MSR_PAT, PAT_VALUE) };
+}
 
 /// Read a model-specific register.
 ///

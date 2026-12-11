@@ -46,6 +46,21 @@ impl Device {
         vmo.map(0, len, flags, nodeos_abi::types::MapWindow::Device)
     }
 
+    /// Queue input bytes on a keyboard or mouse device, as if its controller
+    /// had produced them. Needs a handle with `WRITE` (only `usb` has one).
+    pub fn write(&self, bytes: &[u8]) -> Result<(), Error> {
+        // SAFETY: `bytes` is a valid readable slice of the declared length.
+        let raw = unsafe {
+            sys::syscall3(
+                Syscall::DeviceWrite,
+                self.handle.raw().0 as u64,
+                bytes.as_ptr() as u64,
+                bytes.len() as u64,
+            )
+        };
+        sys::ok(raw)
+    }
+
     /// Drain up to `out.len()` queued bytes (e.g. keyboard scancodes),
     /// non-blocking. Returns the number of bytes copied.
     pub fn read(&self, out: &mut [u8]) -> Result<usize, Error> {

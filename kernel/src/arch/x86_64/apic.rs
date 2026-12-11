@@ -1,8 +1,16 @@
-//! Local APIC (xAPIC) support: timer, EOI and inter-processor interrupts.
+//! Local APIC support: timer, EOI and inter-processor interrupts.
 //!
-//! Registers are reached through the direct physical map rather than a
-//! dedicated mapping, so this module works before the virtual memory manager
-//! exists. All accesses are 32-bit and volatile, as the architecture requires.
+//! Two register interfaces, one module. In xAPIC mode the registers are MMIO,
+//! reached through the direct physical map rather than a dedicated mapping, so
+//! this module works before the virtual memory manager exists; all accesses
+//! are 32-bit and volatile, as the architecture requires. In x2APIC mode they
+//! are MSRs (`0x800 + offset / 16`), and the MMIO page is not the APIC at all.
+//!
+//! QEMU starts every CPU in xAPIC mode. Real firmware often does not: on
+//! machines with interrupt remapping, or with APIC ids above 255, it hands
+//! over in x2APIC mode, and leaving x2APIC is not always allowed (newer Intel
+//! parts can lock it). So the kernel follows the firmware: whichever mode the
+//! boot CPU arrives in is the mode every CPU runs in.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -31,6 +39,28 @@ const LVT_TIMER_PERIODIC: u32 = 1 << 17;
 
 static LAPIC_BASE: AtomicU64 = AtomicU64::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Whether the APICs run in x2APIC mode (registers as MSRs).
+static X2APIC: AtomicBool = AtomicBool::new(false);
+
+/// `IA32_APIC_BASE` bits.
+const APIC_BASE_ENABLE: u64 = 1 << 11;
+const APIC_BASE_X2APIC: u64 = 1 << 10;
+/// First x2APIC MSR; register `offset` is at `X2APIC_MSR + offset / 16`.
+const X2APIC_MSR: u32 = 0x800;
+
+/// Whether `nodeos.x2apic` asked for x2APIC mode even though the firmware
+/// left the APIC in xAPIC mode: how QEMU exercises the x2APIC path.
+static WANT_X2APIC: AtomicBool = AtomicBool::new(false);
+
+/// Ask [`init`] to switch to x2APIC mode where the CPU supports it.
+pub fn request_x2apic() {
+    WANT_X2APIC.store(true, Ordering::Relaxed);
+}
+
+/// Whether the APICs are in x2APIC mode.
+pub fn is_x2apic() -> bool {
+    X2APIC.load(Ordering::Relaxed)
+}
 /// Local APIC timer ticks per second, measured against the PIT.
 static TIMER_HZ: AtomicU64 = AtomicU64::new(0);
 /// Configured scheduler tick rate.
@@ -46,23 +76,57 @@ fn base() -> *mut u32 {
 }
 
 /// Read a local APIC register.
-///
-/// # Safety
-/// The APIC must be mapped, and `offset` must be a valid, readable register.
 unsafe fn read(offset: usize) -> u32 {
-    // SAFETY: the caller guarantees the APIC window is mapped; APIC registers
-    // are 32-bit and must be accessed volatilely.
+    if is_x2apic() {
+        // SAFETY: x2APIC mode is on, so every register MSR exists.
+        return unsafe { cpu::rdmsr(X2APIC_MSR + (offset as u32 >> 4)) } as u32;
+    }
+    // SAFETY: the caller only names architectural register offsets, and the
+    // base is the MMIO page `init` found.
     unsafe { core::ptr::read_volatile(base().byte_add(offset)) }
 }
 
 /// Write a local APIC register.
-///
-/// # Safety
-/// The APIC must be mapped, `offset` must be a writable register, and `value`
-/// must be architecturally valid for it.
 unsafe fn write(offset: usize, value: u32) {
-    // SAFETY: as above.
+    if is_x2apic() {
+        // SAFETY: as `read`.
+        unsafe { cpu::wrmsr(X2APIC_MSR + (offset as u32 >> 4), value as u64) };
+        return;
+    }
+    // SAFETY: as `read`.
     unsafe { core::ptr::write_volatile(base().byte_add(offset), value) }
+}
+
+/// Send an interrupt command: `low` is the ICR's low word (vector, delivery
+/// mode, shorthand), `destination` an APIC id.
+unsafe fn write_icr(destination: u32, low: u32) {
+    if is_x2apic() {
+        // The x2APIC ICR is one 64-bit MSR with a full 32-bit destination,
+        // and has no delivery-status bit to wait on.
+        // SAFETY: x2APIC mode is on.
+        unsafe { cpu::wrmsr(X2APIC_MSR + (REG_ICR_LOW as u32 >> 4), ((destination as u64) << 32) | low as u64) };
+        return;
+    }
+    // SAFETY: xAPIC MMIO, as `write`.
+    unsafe {
+        write(REG_ICR_HIGH, destination << 24);
+        write(REG_ICR_LOW, low);
+    }
+}
+
+/// Turn this CPU's APIC on in the mode the boot CPU chose.
+unsafe fn enable_this_cpu() {
+    // SAFETY: the MSR exists on every CPU with an APIC.
+    let msr = unsafe { cpu::rdmsr(cpu::MSR_APIC_BASE) };
+    let mut wanted = msr | APIC_BASE_ENABLE;
+    if is_x2apic() {
+        wanted |= APIC_BASE_X2APIC;
+    }
+    if wanted != msr {
+        // SAFETY: xAPIC -> x2APIC (or disabled -> enabled) is a legal
+        // transition; the reverse is never attempted.
+        unsafe { cpu::wrmsr(cpu::MSR_APIC_BASE, wanted) };
+    }
 }
 
 /// Whether this CPU reports a local APIC in CPUID.
@@ -90,7 +154,15 @@ pub unsafe fn init(tick_hz: u32) {
     // Set the global enable bit (bit 11) if firmware left it clear.
     // SAFETY: re-writing IA32_APIC_BASE with the enable bit set is the
     // architecturally defined way to turn the APIC on.
-    unsafe { cpu::wrmsr(cpu::MSR_APIC_BASE, apic_base_msr | (1 << 11)) };
+    if apic_base_msr & APIC_BASE_X2APIC != 0 {
+        X2APIC.store(true, Ordering::Release);
+        crate::info!("local APIC: x2APIC mode (left on by the firmware)");
+    } else if WANT_X2APIC.load(Ordering::Relaxed) && cpu::cpuid(1, 0).2 & (1 << 21) != 0 {
+        X2APIC.store(true, Ordering::Release);
+        crate::info!("local APIC: x2APIC mode (nodeos.x2apic)");
+    }
+    // SAFETY: bring-up on the boot CPU.
+    unsafe { enable_this_cpu() };
 
     // SAFETY: the APIC window is now mapped through the direct physical map.
     unsafe {
@@ -122,8 +194,7 @@ pub unsafe fn init(tick_hz: u32) {
 pub unsafe fn init_secondary(tick_hz: u32) {
     // SAFETY: CPUID reported an APIC on the boot CPU, and APs match it.
     unsafe {
-        let apic_base_msr = cpu::rdmsr(cpu::MSR_APIC_BASE);
-        cpu::wrmsr(cpu::MSR_APIC_BASE, apic_base_msr | (1 << 11));
+        enable_this_cpu();
         write(REG_TPR, 0);
         write(REG_SPURIOUS, SPURIOUS_ENABLE | VECTOR_SPURIOUS as u32);
         // Legacy PIC interrupts reach the boot CPU only.
@@ -135,10 +206,16 @@ pub unsafe fn init_secondary(tick_hz: u32) {
     }
 }
 
-/// Wait for the last IPI to leave this APIC (ICR delivery status).
+/// Wait for the previous IPI to leave this APIC (xAPIC only; the x2APIC
+/// has no delivery-status bit). Bounded: a wedged ICR must not hang boot.
 unsafe fn wait_icr_idle() {
-    // SAFETY: the caller's contract: the APIC is enabled.
-    while unsafe { read(REG_ICR_LOW) } & (1 << 12) != 0 {
+    if is_x2apic() {
+        return;
+    }
+    let mut spins = 0u32;
+    // SAFETY: xAPIC MMIO.
+    while unsafe { read(REG_ICR_LOW) } & (1 << 12) != 0 && spins < 10_000_000 {
+        spins += 1;
         cpu::pause();
     }
 }
@@ -156,13 +233,11 @@ pub unsafe fn start_processor(apic_id: u32, page: u8) {
     // SAFETY: the caller's contract; ICR_HIGH is written before ICR_LOW,
     // which sends.
     unsafe {
-        write(REG_ICR_HIGH, apic_id << 24);
-        write(REG_ICR_LOW, INIT | ASSERT);
+        write_icr(apic_id, INIT | ASSERT);
         wait_icr_idle();
         crate::time::spin_ns(10_000_000);
         for _ in 0..2 {
-            write(REG_ICR_HIGH, apic_id << 24);
-            write(REG_ICR_LOW, STARTUP | ASSERT | page as u32);
+            write_icr(apic_id, STARTUP | ASSERT | page as u32);
             wait_icr_idle();
             crate::time::spin_ns(200_000);
         }
@@ -175,7 +250,7 @@ pub fn id() -> u32 {
         return 0;
     }
     // SAFETY: the APIC is enabled, so its window is mapped.
-    unsafe { read(REG_ID) >> 24 }
+    if is_x2apic() { unsafe { read(REG_ID) } } else { unsafe { read(REG_ID) >> 24 } }
 }
 
 /// The local APIC version register.
@@ -215,7 +290,7 @@ unsafe fn calibrate_timer() {
         write(REG_TIMER_INIT, u32::MAX);
 
         let start = read(REG_TIMER_CURRENT);
-        pit::calibrate_window(window_ticks, || {});
+        crate::time::calibration_delay_10ms(window_ticks);
         let end = read(REG_TIMER_CURRENT);
 
         write(REG_TIMER_INIT, 0);
@@ -308,7 +383,7 @@ pub unsafe fn send_ipi(target: IpiTarget, vector: u8) {
         return;
     }
     let (dest_field, shorthand) = match target {
-        IpiTarget::Cpu(id) => (id << 24, 0b00u32),
+        IpiTarget::Cpu(id) => (id, 0b00u32),
         IpiTarget::All => (0, 0b10),
         IpiTarget::Others => (0, 0b11),
     };
@@ -317,8 +392,7 @@ pub unsafe fn send_ipi(target: IpiTarget, vector: u8) {
     // SAFETY: ICR_HIGH must be written before ICR_LOW, which is what actually
     // fires the IPI.
     unsafe {
-        write(REG_ICR_HIGH, dest_field);
-        write(REG_ICR_LOW, low);
+        write_icr(dest_field, low);
     }
 }
 

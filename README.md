@@ -60,6 +60,7 @@ and the whole thing runs in QEMU today.
 | OpenGL and EGL in software (Mesa llvmpipe) | working: desktop GL 4.5 |
 | Hearts of Iron IV, the unmodified Linux build (`docs/HOI4.md`) | menu and campaign playable, slowly (4-6 fps) |
 | NodeFS: copy-on-write, checksummed, crash-consistent disk (`docs/FILESYSTEM.md`) | working; FAT still mounts |
+| Real PCs from a USB stick: UEFI, USB keyboard and mouse, external monitor (`docs/HARDWARE.md`) | tested in QEMU (UEFI, xHCI, two GPUs); disk in RAM, no network or sound |
 | Userspace services (ramfs, devmgr) | in progress |
 
 ## Quick start
@@ -383,6 +384,8 @@ docs/       design documents
 * [`docs/BUILD.md`](docs/BUILD.md) -- how a bare-metal kernel gets built with a
   stable Rust toolchain and no custom target.
 * [`docs/NXF.md`](docs/NXF.md) -- the executable format.
+* [`docs/HARDWARE.md`](docs/HARDWARE.md) -- booting a real PC from a USB stick:
+  the external monitor, USB input, and what QEMU had been hiding.
 * [`docs/CONSOLE.md`](docs/CONSOLE.md) -- the full-screen console, display broker
   and shell workflows.
 * [`docs/DOOM.md`](docs/DOOM.md) -- what porting Doom exercised, and the one

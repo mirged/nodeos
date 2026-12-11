@@ -67,6 +67,14 @@ pub enum DeviceKind {
         /// Whether a mouse answered the bring-up probe.
         present: bool,
     },
+    /// A disk image the boot loader put in RAM (the `disk` module), served by
+    /// `fs` on machines with no disk controller it can drive.
+    RamDisk {
+        /// Physical base address of the image.
+        phys_base: u64,
+        /// Length in bytes.
+        size: u64,
+    },
     /// A claimed PCI function, reduced to the BARs and interrupt line a
     /// userspace driver can use.
     Pci {
@@ -126,6 +134,9 @@ pub enum PciRole {
     VirtioBlk,
     /// Intel 82540EM-compatible Ethernet controller.
     E1000,
+    /// A USB host controller speaking xHCI (class 0x0C, sub-class 0x03,
+    /// programming interface 0x30), driven by `usb`.
+    Xhci,
 }
 
 /// Errors from device operations.
@@ -228,6 +239,21 @@ impl Device {
         Arc::new(Self {
             header: ObjectHeader::new(ObjectType::Device, Signals::NONE),
             kind: DeviceKind::Ps2Mouse { present },
+            vmo: IrqSpinLock::new(None),
+            input: IrqSpinLock::new(InputQueue::new()),
+        })
+    }
+
+    /// Wrap a disk image the loader left in physical memory.
+    ///
+    /// # Safety
+    /// `phys_base..phys_base + size` must be memory that nothing else in the
+    /// kernel will hand out: a boot module, which the frame allocator keeps
+    /// reserved.
+    pub unsafe fn ram_disk(phys_base: u64, size: u64) -> Arc<Self> {
+        Arc::new(Self {
+            header: ObjectHeader::new(ObjectType::Device, Signals::NONE),
+            kind: DeviceKind::RamDisk { phys_base, size },
             vmo: IrqSpinLock::new(None),
             input: IrqSpinLock::new(InputQueue::new()),
         })
@@ -371,6 +397,7 @@ impl Device {
         let (phys_base, size) = match self.kind {
             DeviceKind::FramebufferMmio { phys_base, size, .. } => (phys_base, size),
             DeviceKind::Pci { mmio: Some(window), .. } => (window.base, window.len),
+            DeviceKind::RamDisk { phys_base, size } => (phys_base, size),
             _ => return Err(DeviceError::WrongKind),
         };
         let mut slot = self.vmo.lock();
@@ -400,6 +427,30 @@ impl Device {
     pub fn push_input(&self, byte: u8) {
         self.input.lock().push(byte);
         self.header.signals().update(Signals::READABLE, Signals::NONE);
+    }
+
+    /// Queue bytes produced by a driver in userspace -- the USB keyboard and
+    /// mouse, translated into the PS/2 byte streams this device already
+    /// carries -- as though the controller had delivered them.
+    ///
+    /// All of `bytes` goes in under one lock, so a multi-byte scancode or a
+    /// mouse packet is never interleaved with bytes from the interrupt
+    /// handler. Only the two input kinds accept this.
+    pub fn inject(&self, bytes: &[u8]) -> Result<(), DeviceError> {
+        if !matches!(self.kind, DeviceKind::Ps2Keyboard | DeviceKind::Ps2Mouse { .. }) {
+            return Err(DeviceError::WrongKind);
+        }
+        if bytes.len() > INPUT_QUEUE_LEN {
+            return Err(DeviceError::OutOfRange);
+        }
+        {
+            let mut queue = self.input.lock();
+            for &byte in bytes {
+                queue.push(byte);
+            }
+        }
+        self.header.signals().update(Signals::READABLE, Signals::NONE);
+        Ok(())
     }
 
     /// Drain up to `out.len()` queued input bytes, returning how many were

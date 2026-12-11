@@ -175,6 +175,7 @@ fn dispatch(syscall: Syscall, args: &Args, frame: &mut TrapFrame) -> Result<i64,
         Syscall::DevicePioRead => sys_device_pio_read(args),
         Syscall::DevicePioWrite => sys_device_pio_write(args),
         Syscall::DeviceDmaAlloc => sys_device_dma_alloc(args),
+        Syscall::DeviceWrite => sys_device_write(args),
 
         Syscall::FutexWait => crate::sync::futex::wait(args.a0, args.a1 as u32, args.a2),
         Syscall::FutexWake => crate::sync::futex::wake(args.a0, args.a1 as u32),
@@ -706,6 +707,9 @@ fn decode_map_flags(raw: u32) -> MapFlags {
     if raw & AbiMapFlags::DEVICE.0 != 0 {
         flags = flags.or(MapFlags::DEVICE);
     }
+    if raw & AbiMapFlags::WRITE_COMBINE.0 != 0 {
+        flags = flags.or(MapFlags::WRITE_COMBINE);
+    }
     flags
 }
 
@@ -909,17 +913,22 @@ fn sys_device_info(args: &Args) -> Result<i64, Error> {
             present: present as u32,
             ..Default::default()
         },
-        DeviceKind::Pci { role, vendor, device, windows, irq, .. } => {
+        DeviceKind::RamDisk { size, .. } => {
+            DeviceInfo { kind: device_kind::RAM_DISK, present: 1, mmio_len: size, ..Default::default() }
+        }
+        DeviceKind::Pci { role, vendor, device, windows, irq, mmio } => {
             let mut info = DeviceInfo {
                 kind: match role {
                     crate::obj::device::PciRole::Ac97 => device_kind::AC97,
                     crate::obj::device::PciRole::VirtioBlk => device_kind::VIRTIO_BLK,
                     crate::obj::device::PciRole::E1000 => device_kind::E1000,
+                    crate::obj::device::PciRole::Xhci => device_kind::XHCI,
                 },
                 vendor: vendor as u32,
                 device: device as u32,
                 irq: irq as u32,
                 present: 1,
+                mmio_len: mmio.map_or(0, |window| window.len),
                 ..Default::default()
             };
             for (index, window) in windows.iter().enumerate() {
@@ -954,6 +963,28 @@ fn sys_device_read(args: &Args) -> Result<i64, Error> {
     let n = device.drain(&mut bytes);
     uaccess::write_bytes(args.a1, &bytes[..n])?;
     Ok(n as i64)
+}
+
+/// `device_write(device, ptr, len) -> status`
+///
+/// Queues input bytes on a keyboard or mouse device. The USB driver holds
+/// these two devices with `WRITE`, which no other handle to them carries, and
+/// feeds them the PS/2 byte streams it translates its HID reports into: one
+/// input path for the display broker, whatever the keyboard is plugged into.
+fn sys_device_write(args: &Args) -> Result<i64, Error> {
+    let process = current()?;
+    let handle = process
+        .handles()
+        .get_checked(handle_of(args.a0), Rights::WRITE)
+        .map_err(map_object_error)?;
+    let device = object_arc::<Device>(handle.object())?;
+    let len = args.a2 as usize;
+    if len > 256 {
+        return Err(Error::InvalidArgument);
+    }
+    let bytes = uaccess::read_bytes(args.a1, len)?;
+    device.inject(&bytes).map_err(map_device_error)?;
+    Ok(0)
 }
 
 /// `device_pio_read(device, window, offset, width) -> value`

@@ -48,7 +48,8 @@ use alloc::vec::Vec;
 
 use libnode::Error;
 
-use crate::virtio::{VirtioBlk, MAX_TRANSFER, SECTOR_SIZE};
+use crate::block::BlockDev;
+use crate::virtio::{MAX_TRANSFER, SECTOR_SIZE};
 
 /// Attribute bit: read-only.
 const ATTR_READ_ONLY: u8 = 0x01;
@@ -138,7 +139,7 @@ pub struct Listing {
 
 /// A mounted FAT volume.
 pub struct Fat {
-    disk: VirtioBlk,
+    disk: BlockDev,
     flavour: Flavour,
     bytes_per_sector: u32,
     sectors_per_cluster: u32,
@@ -171,7 +172,7 @@ pub struct Fat {
 
 impl Fat {
     /// Read the boot sector and work out the geometry.
-    pub fn mount(mut disk: VirtioBlk) -> Result<Self, Error> {
+    pub fn mount(mut disk: BlockDev) -> Result<Self, Error> {
         let mut boot = vec![0u8; SECTOR_SIZE];
         disk.read(0, &mut boot)?;
 

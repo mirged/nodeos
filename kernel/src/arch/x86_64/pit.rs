@@ -15,6 +15,15 @@ const SPEAKER_CONTROL: u16 = 0x61;
 /// The PIT's fixed input frequency, 1.193182 MHz.
 pub const PIT_FREQUENCY: u32 = 1_193_182;
 
+/// Whether the last [`calibrate_window`] gave up waiting for the PIT.
+static TIMED_OUT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the last calibration window timed out rather than elapsed: the
+/// PIT is absent or clock-gated, and its measurement is meaningless.
+pub fn last_window_timed_out() -> bool {
+    TIMED_OUT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Run `f` while PIT channel 2 counts down `ticks` input cycles, and return
 /// what `f` returned.
 ///
@@ -42,14 +51,20 @@ pub unsafe fn calibrate_window<T>(ticks: u16, f: impl FnOnce() -> T) -> T {
         let result = f();
 
         // Wait for the output pin (bit 5 of port 0x61) to go high.
+        // Bounded, because a clock-gated PIT never raises OUT2: about a
+        // second of port reads (each ~1 us on real hardware), against the
+        // ~10k a 10 ms window takes when the PIT works.
         let mut guard = 0u64;
+        let mut timed_out = false;
         while port::inb(SPEAKER_CONTROL) & 0x20 == 0 {
             guard += 1;
-            if guard > 100_000_000 {
+            if guard > 2_000_000 {
+                timed_out = true;
                 break;
             }
             core::hint::spin_loop();
         }
+        TIMED_OUT.store(timed_out, core::sync::atomic::Ordering::Relaxed);
 
         // Close the gate again.
         port::outb(SPEAKER_CONTROL, control & !0x01);

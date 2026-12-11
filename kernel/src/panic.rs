@@ -32,6 +32,8 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     // SAFETY: the machine is dead; a torn line of output is preferable to no
     // output at all.
     unsafe { serial::force_unlock() };
+    // SAFETY: as above; the screen may be the only place anyone will see this.
+    unsafe { crate::drivers::fbcon::panic_mode() };
 
     kprintln!("\n\x1b[1;35m================ NodeOS kernel panic ================\x1b[0m");
     if let Some(location) = info.location() {

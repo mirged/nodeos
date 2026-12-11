@@ -38,6 +38,7 @@
 extern crate alloc;
 
 mod fat;
+mod block;
 mod virtio;
 mod volume;
 
@@ -52,6 +53,7 @@ use libnode::device::Device;
 use libnode::wait::wait_any;
 use libnode::{println, Channel, Env, Error, Message};
 
+use block::{BlockDev, RamDisk};
 use virtio::VirtioBlk;
 use volume::{Node, Volume};
 
@@ -106,26 +108,39 @@ fn run(mut env: Env) -> i32 {
     };
 
     let device = Device::from_handle(device_handle);
-    match device.info() {
-        Ok(info) if info.kind == device_kind::VIRTIO_BLK => {}
-        Ok(info) => {
-            println!("fs: device is kind {}, not a virtio disk; exiting", info.kind);
-            return 1;
-        }
+    let info = match device.info() {
+        Ok(info) => info,
         Err(error) => {
             println!("fs: device_info failed ({error:?}); exiting");
             return 1;
         }
-    }
-
-    let disk = match VirtioBlk::new(device) {
-        Ok(disk) => disk,
-        Err(error) => {
-            println!("fs: could not initialise the disk ({error:?}); exiting");
+    };
+    let disk = match info.kind {
+        device_kind::VIRTIO_BLK => match VirtioBlk::new(device) {
+            Ok(disk) => {
+                println!("fs: virtio disk with {} sectors ({} MiB)", disk.capacity(), disk.capacity() / 2048);
+                BlockDev::Virtio(disk)
+            }
+            Err(error) => {
+                println!("fs: could not initialise the disk ({error:?}); exiting");
+                return 1;
+            }
+        },
+        device_kind::RAM_DISK => match RamDisk::new(&device, info.mmio_len) {
+            Ok(disk) => {
+                println!("fs: disk image in RAM, {} MiB; changes are lost at power-off", info.mmio_len >> 20);
+                BlockDev::Ram(disk)
+            }
+            Err(error) => {
+                println!("fs: could not map the RAM disk ({error:?}); exiting");
+                return 1;
+            }
+        },
+        kind => {
+            println!("fs: device is kind {kind}, not a disk; exiting");
             return 1;
         }
     };
-    println!("fs: virtio disk with {} sectors ({} MiB)", disk.capacity(), disk.capacity() / 2048);
 
     let volume = match Volume::mount(disk) {
         Ok(volume) => volume,

@@ -96,6 +96,12 @@ pub extern "C" fn kmain(magic: u32, info: u64) -> ! {
     }
     info!("physical memory: {} MiB usable, top of RAM {:#x}", usable / (1024 * 1024), highest);
 
+    let cmdline = boot_info.cmdline().unwrap_or("");
+    if let Some(fb) = boot_info.framebuffer() {
+        // Before anything else is logged worth reading: this is the only log
+        // a machine without a serial port has.
+        drivers::fbcon::init(fb.addr, fb.width, fb.height, fb.pitch, fb.bpp, cmdline.contains("nodeos.fblog"));
+    }
     match boot_info.framebuffer() {
         Some(fb) => info!(
             "framebuffer: {}x{}x{} at {:#x} (pitch {})",
@@ -106,6 +112,10 @@ pub extern "C" fn kmain(magic: u32, info: u64) -> ! {
 
     for module in boot_info.modules() {
         info!("module {:?}: {:#x}..{:#x} ({} KiB)", module.name, module.start, module.end, module.len() / 1024);
+    }
+
+    if cmdline.contains("nodeos.x2apic") {
+        arch::x86_64::apic::request_x2apic();
     }
 
     // ---- Clock -------------------------------------------------------------
@@ -133,6 +143,8 @@ pub extern "C" fn kmain(magic: u32, info: u64) -> ! {
     // reached through the direct physical map instead.
     // SAFETY: the direct map covers the whole of physical memory.
     let boot_info = unsafe { boot_info.relocated(mm::layout::PHYSMAP_BASE) };
+    // SAFETY: once, right after `mm::init`; nothing else uses the window.
+    unsafe { drivers::fbcon::map() };
     mm::selftest();
 
     // ---- Tasking -----------------------------------------------------------
@@ -165,7 +177,8 @@ pub extern "C" fn kmain(magic: u32, info: u64) -> ! {
     // After the scheduler and the syscall MSRs, which each AP sets up for
     // itself the same way, and before anything is launched onto them.
     // SAFETY: once, on the boot CPU.
-    unsafe { arch::x86_64::smp::start_secondary_cpus(boot_info.rsdp()) };
+    let smp = !boot_info.cmdline().is_some_and(|line| line.contains("nodeos.nosmp"));
+    unsafe { arch::x86_64::smp::start_secondary_cpus(boot_info.rsdp(), smp) };
     // RAM above 4 GiB, now that the direct map covers it and the APs'
     // trampoline page table (which must be below 4 GiB) exists.
     // SAFETY: once, after both.
@@ -200,11 +213,36 @@ pub extern "C" fn kmain(magic: u32, info: u64) -> ! {
     // SAFETY: the boot CPU, single-threaded, before any userspace exists.
     let functions = unsafe { arch::x86_64::pci::scan() };
     info!("pci: {} function(s) on the bus", functions.len());
+    for function in functions.iter() {
+        debug!(
+            "pci: {:02x}:{:02x}.{} {:04x}:{:04x} class {:02x}{:02x}{:02x}",
+            function.address.bus,
+            function.address.slot,
+            function.address.func,
+            function.vendor,
+            function.device,
+            function.class,
+            function.subclass,
+            function.prog_if
+        );
+    }
     let audio = claim_pci(&functions, obj::device::PciRole::Ac97, "audio");
-    let storage = claim_pci(&functions, obj::device::PciRole::VirtioBlk, "storage");
+    let mut storage = claim_pci(&functions, obj::device::PciRole::VirtioBlk, "storage");
     let network = claim_pci(&functions, obj::device::PciRole::E1000, "network");
+    let usb = claim_all_xhci(&functions);
 
-    let devices = launch::BootDevices { framebuffer, keyboard, pointer, audio, storage, network };
+    // No disk controller a driver here can drive -- every real machine, for
+    // now -- but the loader brought the disk image along as a module: serve
+    // that from RAM. Changes last until the machine is switched off.
+    if storage.is_none() {
+        if let Some(module) = boot_info.modules().find(|module| module.name == "disk") {
+            info!("storage: no disk controller; serving the {} MiB `disk` module from RAM", module.len() >> 20);
+            // SAFETY: a boot module, which the frame allocator keeps reserved.
+            storage = Some(unsafe { obj::Device::ram_disk(module.start, module.len() as u64) });
+        }
+    }
+
+    let devices = launch::BootDevices { framebuffer, keyboard, pointer, audio, storage, network, usb };
 
     // SAFETY: memory management and the scheduler are up, and `boot_info` has
     // been relocated to the direct physical map.
@@ -253,6 +291,7 @@ fn claim_pci(
         // QEMU's Intel 82540EM model; the driver only claims the device model
         // it has been tested against.
         obj::device::PciRole::E1000 => (|f| f.vendor == 0x8086 && f.device == 0x100E, &[0]),
+        obj::device::PciRole::Xhci => (is_xhci, &[0]),
     };
 
     let function = functions.iter().find(|f| {
@@ -272,6 +311,33 @@ fn claim_pci(
         role
     );
     Some(device)
+}
+
+/// Class 0x0C (serial bus), sub-class 0x03 (USB), interface 0x30 (xHCI).
+fn is_xhci(function: &arch::x86_64::pci::Function) -> bool {
+    function.class == 0x0C && function.subclass == 0x03 && function.prog_if == 0x30
+}
+
+/// Claim every xHCI controller: a laptop has one in the chipset for its
+/// USB-A ports and often another for USB-C, and a keyboard could be on
+/// either.
+fn claim_all_xhci(functions: &[arch::x86_64::pci::Function]) -> alloc::vec::Vec<alloc::sync::Arc<obj::Device>> {
+    let mut claimed = alloc::vec::Vec::new();
+    for function in functions.iter().filter(|f| is_xhci(f) && f.mmio_base(0).is_some()) {
+        // SAFETY: from the scan above, claimed once, before userspace exists.
+        let device = unsafe { obj::Device::pci(obj::device::PciRole::Xhci, function, &[0]) };
+        info!(
+            "pci: claimed usb at {:02x}:{:02x}.{} ({:04x}:{:04x}), registers at {:#x}",
+            function.address.bus,
+            function.address.slot,
+            function.address.func,
+            function.vendor,
+            function.device,
+            function.mmio_base(0).unwrap_or(0)
+        );
+        claimed.push(device);
+    }
+    claimed
 }
 
 fn banner() {

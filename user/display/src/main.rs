@@ -115,7 +115,7 @@ fn run(mut env: Env) -> i32 {
     }
     let Ok(mapping) = fb.map(
         info.pitch as u64 * info.height as u64,
-        MapFlags::WRITE.or(MapFlags::DEVICE),
+        MapFlags::WRITE.or(MapFlags::WRITE_COMBINE),
     ) else {
         return 1;
     };
