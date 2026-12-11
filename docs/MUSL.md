@@ -32,11 +32,14 @@ QEMU.
 | K7: upcalls (`upcall_register`, `upcall_return`, `thread_interrupt`, `process_interrupt`, `thread_set_altstack`, syscalls 40-44); user code preempted by the timer | `kernel/src/task/upcall.rs`, `arch/x86_64/trap.rs` | done |
 | Signals: `sigaction`, masks, `sigsuspend`, `sigaltstack`, faults as `SIGSEGV`/`SIGFPE`/..., `kill` and `tkill`, Ctrl+C as `SIGINT` | `user/lx/src/signal.rs`, `user/console/`, `user/shell/` | done |
 | K9: raw syscalls from foreign binaries (`process_set_native_range`, `thread_get_fs_base`, syscalls 45-46; `UPCALL_SYSCALL`) and the `linux` loader | `kernel/src/syscall/mod.rs`, `user/lx/src/linux.rs`, `user/lx/linux/linux.c` | done: unmodified static and dynamic glibc programs, C++ and Debian's `ls`/`sort`/`sha256sum` run, with a Linux root at `/system/linux` (`make test-linux`) |
-| K4, K6: copying `fork` | | not started |
+| Copying `fork` for Linux binaries: `process_clone_into` (syscall 51) copies the caller's private memory eagerly and duplicates its handles at the same values; liblx starts the child's thread at a trampoline that resets its own state and resumes the frame with `rax = 0`. Pipes are kernel channel pairs, so they cross a fork. K6 (copy-on-write snapshots) would make the copy cheap; musl programs still use spawn-on-exec | `kernel/src/mm/space.rs`, `kernel/src/syscall/mod.rs`, `user/lx/src/fork.rs`, `user/lx/src/pipe.rs` | done: Debian's bash runs `$(…)`, subshells, pipelines and `wait` (`make test-linux`) |
 | K8: `clock_realtime` (CMOS RTC at boot), `entropy` (ChaCha20 seeded from RDSEED/RDRAND and TSC jitter) (syscalls 38, 39) | `kernel/src/time.rs`, `kernel/src/entropy.rs` | done |
 | Sockets: AF_INET TCP/UDP through the network service (`docs/NET.md`) | `user/lx/src/net.rs`, `user/net/` | done: curl 8.11 over HTTP |
 | Raw-mode terminal input and line-editor escape sequences | `user/lx/src/fs.rs`, `user/libdraw/src/text.rs` | done: kirc 1.2.2 talks IRC over the network |
 | AF_UNIX stream sockets with `SCM_RIGHTS`, and a Wayland compositor in liblx | `user/lx/src/unix.rs`, `user/lx/src/wl.rs` | done: SDL2 and Mesa's EGL (`make test-linux`, `make test-gl`) |
+| AF_UNIX between processes: a named socket is a listener channel the `fs` service keeps at its path (`FS_BIND`, `FS_CONNECT`); a connection or `socketpair` is a channel pair; `SCM_RIGHTS` passes descriptors by describing each one and carrying its channel (`passed` kinds in `fs.rs`). `SO_PEERCRED`, `accept4`, `shutdown` | `user/lx/src/stream.rs`, `user/lx/src/unix.rs`, `user/fs/src/main.rs` | done: a tmux client talks to its server |
+| Pseudo-terminals: `/dev/ptmx`, `/dev/pts/N`, `TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTPEER`, window size with `SIGWINCH`. A pty is a channel pair; the line discipline (canonical input, echo, `ICRNL`, `ONLCR`, `VINTR` as `SIGINT`) runs on the slave's side. A program `execve`d on a pty gets a console channel its relay serves from the pty | `user/lx/src/pty.rs`, `user/lx/src/relay.rs` | done: tmux panes, `forkpty` |
+| Around them: `#!` scripts in `execve`, `select`/`pselect6` over `poll`, `close_range`, `fchdir`; sessions and process groups as no-ops (each process leads its own, so `kill(-pid)` signals the child `pid`); `SIGHUP` when a process's terminal goes away; `/proc/stat`, `/proc/loadavg`, `/proc/uptime`, `/proc/net/dev` and listings for `/dev`, `/proc` and `/sys` | `user/lx/src/` | done: hollywood runs under tmux, with htop, cmatrix and jp2a in its panes (bundle: `scripts/build-hollywood.sh`) |
 | What a large glibc program asks of the system: `mincore`, `MADV_DONTNEED`, `/proc/cpuinfo` and `/proc/meminfo`, `/dev/urandom`, `inotify` (never fires) | `user/lx/src/`, syscalls 47-50 | done: Hearts of Iron IV runs (docs/HOI4.md) |
 
 What liblx answers today: `read`, `write`, `readv`, `writev`, `pread64` and
@@ -710,16 +713,16 @@ only liblx and the `net` service (`docs/NET.md`). `make test-net` and
 
 * **Networking beyond IPv4 client sockets.** What exists is in `docs/NET.md`:
   AF_INET TCP and UDP through the network service, which is what `curl` needs.
-  Listening sockets, IPv6 and TLS are not there. `AF_UNIX` would be built on
-  channels and should carry handles in `SCM_RIGHTS`, which maps directly onto
-  channel capability transfer.
+  Listening sockets, IPv6 and TLS are not there. (`AF_UNIX` is done, see the
+  table above.)
 * **Users and permissions.** There are none, which is the point of NodeOS.
   `getuid` returns 0 so that programs which insist on root are satisfied,
   `setuid` succeeds as a no-op, and file modes are synthesized. Authority is
   still decided only by the handles the process holds.
-* **`/proc` and `/sys`.** Programs that read `/proc/self/maps`,
-  `/proc/cpuinfo` or `/proc/meminfo` can be served by liblx synthesizing those
-  few files. A real `procfs` is unnecessary.
+* **`/proc` and `/sys`.** liblx synthesizes the few files programs read
+  (`linux.rs`, `synthetic_file`). They describe the machine at rest: no
+  per-process entries, CPU time all idle, network counters at zero. A real
+  `procfs` is unnecessary.
 * **`io_uring`, `ptrace`, `epoll`.** `epoll` is easy on top of `wait` (an
   interest list kept in liblx) and is worth doing once programs need it. The
   other two are not.

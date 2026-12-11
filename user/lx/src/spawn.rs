@@ -175,11 +175,25 @@ fn leave_child(value: i64) -> ! {
     unsafe { __lx_clone_resume(mode.resume_sp, value) }
 }
 
-fn new_pid() -> i32 {
+pub(crate) fn new_pid() -> i32 {
     let mut next = NEXT_PID.lock();
     let pid = *next;
     *next += 1;
     pid
+}
+
+/// A forked child (`fork.rs`), for `wait4` and `kill`.
+pub(crate) fn add_forked(pid: i32, handle: u32) {
+    let process = Process::from_handle(Handle::from_raw(HandleValue(handle)));
+    CHILDREN.lock().push(Child { pid, process: Some(process), code: None });
+}
+
+/// In a forked child: the parent's children are not its own. Their handles
+/// are this process's copies, and go.
+pub(crate) fn after_fork() {
+    CHILDREN.lock().clear();
+    // A vfork child that forked: what it borrowed stays with the parent.
+    core::mem::forget(CHILD_MODE.lock().take());
 }
 
 /// `_exit` in child mode: the child has ended before exec'ing.
@@ -208,9 +222,44 @@ unsafe fn strings(array: *const *const u8) -> Result<Vec<String>, i64> {
     Ok(out)
 }
 
-/// Start `path` with `argv` and `envp` and return its pid.
+/// A script's `#!` line, as Linux reads it: the interpreter, and at most one
+/// argument (the rest of the line, trimmed).
+fn interpreter(path: &str) -> Option<(String, Option<String>)> {
+    let head = crate::fs::read_head(path, 256)?;
+    let line = head.strip_prefix(b"#!")?;
+    let line = &line[..line.iter().position(|b| *b == b'\n').unwrap_or(line.len())];
+    let line = core::str::from_utf8(line).ok()?.trim();
+    let (program, argument) = match line.split_once([' ', '\t']) {
+        Some((program, rest)) => (program, Some(rest.trim()).filter(|rest| !rest.is_empty())),
+        None => (line, None),
+    };
+    if program.is_empty() {
+        return None;
+    }
+    Some((String::from(program), argument.map(String::from)))
+}
+
+/// Start `path` with `argv` and `envp` and return its pid. A script starts
+/// its `#!` interpreter with the script's path, as Linux does.
 fn start(path: &str, argv: &[String], envp: &[String]) -> Result<i32, i64> {
-    let path = crate::fs::absolute(path)?;
+    let mut path = String::from(path);
+    let mut argv = argv.to_vec();
+    // An interpreter may be a script too; Linux allows a few levels.
+    for _ in 0..4 {
+        let resolved = crate::fs::absolute(&path)?;
+        if !crate::fs::is_file(&resolved) {
+            return Err(ENOENT);
+        }
+        let Some((program, argument)) = interpreter(&resolved) else { break };
+        let mut next = alloc::vec![program.clone()];
+        next.extend(argument);
+        next.push(path.clone());
+        next.extend(argv.iter().skip(1).cloned());
+        path = program;
+        argv = next;
+    }
+    let argv = &argv[..];
+    let path = crate::fs::absolute(&path)?;
     if !crate::fs::is_file(&path) {
         return Err(ENOENT);
     }
@@ -232,6 +281,10 @@ fn start(path: &str, argv: &[String], envp: &[String]) -> Result<i32, i64> {
     let console = borrow(console);
     let files = borrow(files);
     let network = (network != 0).then(|| borrow(network));
+    // A program that draws starts programs that draw: each child gets a
+    // display connection of its own, through this one.
+    let display = crate::wl::session_display();
+    let display = (display != 0).then(|| borrow(display));
     // A child whose streams go elsewhere gets a console this process serves.
     let (served, handed) = if relayed {
         let (served, handed) = Channel::create().map_err(from_error)?;
@@ -242,7 +295,7 @@ fn start(path: &str, argv: &[String], envp: &[String]) -> Result<i32, i64> {
     let launched = libnode::session::launch(
         handed.as_ref().unwrap_or(&console),
         &files,
-        None,
+        display.as_deref(),
         None,
         network.as_deref(),
         &path,
@@ -294,11 +347,29 @@ pub unsafe fn execve(path: *const u8, argv: *const *const u8, envp: *const *cons
         drop((path, argv, envp));
         leave_child(pid as i64);
     }
+    // This process now only stands in for the program, serving its console
+    // and waiting for it: the old image's descriptors go, so that a pipe or
+    // pty end the program was never going to hold does not stay open here.
+    crate::fs::close_all();
+    // Signals sent to this process are meant for the program: it is what
+    // runs under this pid now. They go on to it, and this process ends the
+    // way the program does.
     let mut status = 0i32;
-    // SAFETY: `status` is a valid int.
-    unsafe { wait4(pid, &mut status, 0, core::ptr::null_mut()) };
-    let code = if status & 0x7f != 0 { 128 + (status & 0x7f) } else { (status >> 8) & 0xff };
-    crate::exit(code)
+    loop {
+        // SAFETY: `status` is a valid int.
+        let waited = unsafe { wait4(pid, &mut status, 0, core::ptr::null_mut()) };
+        if waited == -EINTR {
+            for signal in crate::signal::take_pending() {
+                kill(pid, signal);
+            }
+            continue;
+        }
+        break;
+    }
+    if status & 0x7f != 0 {
+        crate::signal::die(status & 0x7f);
+    }
+    crate::exit((status >> 8) & 0xff)
 }
 
 /// The Linux wait status for a NodeOS exit code: a fault ends a process with

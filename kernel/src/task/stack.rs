@@ -6,7 +6,7 @@
 //! allocation happens to sit underneath.
 
 use crate::arch::PAGE_SIZE;
-use crate::mm::paging::{self, PageFlags};
+use crate::mm::paging::PageFlags;
 use crate::mm::phys::{self, Pfn};
 use crate::mm::{kernel_mapper, layout};
 use crate::sync::IrqSpinLock;
@@ -24,7 +24,15 @@ const STACK_SLOT: u64 = ((KERNEL_STACK_PAGES + 1) * PAGE_SIZE) as u64;
 
 struct StackAllocator {
     next: u64,
-    free: Vec<u64>,
+    /// Stacks whose threads are gone, still mapped: (base, frames).
+    ///
+    /// A freed stack is kept rather than unmapped because unmapping would
+    /// need every CPU's TLB flushed, not just this one's: a CPU that still
+    /// held the old translation would run the next thread given this slot
+    /// on frames already handed to someone else. Kept mapped, the slot's
+    /// translation never changes. The pool is as large as the most threads
+    /// that ever existed at once.
+    free: Vec<(u64, Vec<Pfn>)>,
 }
 
 static ALLOCATOR: IrqSpinLock<StackAllocator> =
@@ -39,19 +47,22 @@ pub struct KernelStack {
 impl KernelStack {
     /// Allocate a kernel stack with a guard page.
     pub fn new() -> Option<Self> {
+        let reused = ALLOCATOR.lock().free.pop();
+        if let Some((base, frames)) = reused {
+            // A new thread starts on a clean stack, as it would on fresh
+            // zeroed frames: the FPU area above the top in particular.
+            // SAFETY: these pages are mapped, and owned by this stack alone.
+            unsafe { core::ptr::write_bytes((base + PAGE_SIZE as u64) as *mut u8, 0, KERNEL_STACK_SIZE) };
+            return Some(Self { base, frames });
+        }
         let base = {
             let mut allocator = ALLOCATOR.lock();
-            match allocator.free.pop() {
-                Some(base) => base,
-                None => {
-                    let base = allocator.next;
-                    if base + STACK_SLOT >= layout::KERNEL_STACK_END {
-                        return None;
-                    }
-                    allocator.next += STACK_SLOT;
-                    base
-                }
+            let base = allocator.next;
+            if base + STACK_SLOT >= layout::KERNEL_STACK_END {
+                return None;
             }
+            allocator.next += STACK_SLOT;
+            base
         };
 
         // Slot layout: [guard page][stack pages...]. The guard sits *below* the
@@ -118,16 +129,9 @@ impl KernelStack {
 
 impl Drop for KernelStack {
     fn drop(&mut self) {
-        let mapper = kernel_mapper();
-        for (i, pfn) in self.frames.iter().enumerate() {
-            let virt = self.base + PAGE_SIZE as u64 * (1 + i as u64);
-            // SAFETY: this stack owns these mappings and is being destroyed.
-            unsafe { mapper.unmap(virt) };
-            // SAFETY: the frame is now unmapped and unreferenced.
-            unsafe { phys::free(*pfn) };
-        }
-        paging::flush_all();
-        ALLOCATOR.lock().free.push(self.base);
+        // Into the pool, still mapped (see `StackAllocator::free`).
+        let frames = core::mem::take(&mut self.frames);
+        ALLOCATOR.lock().free.push((self.base, frames));
     }
 }
 

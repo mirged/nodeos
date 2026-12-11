@@ -55,6 +55,14 @@ struct CpuScheduler {
     /// The thread this CPU last switched away from, until the switch is
     /// complete and its `on_cpu` can be cleared ([`finish_switch`]).
     prev: IrqSpinLock<Option<Arc<Thread>>>,
+    /// The process whose page tables this CPU has loaded in CR3.
+    ///
+    /// Holding it keeps those tables alive while they are loaded. A thread
+    /// that exits runs on until its last `schedule`, still on its process's
+    /// tables, and by then the parent may have closed its handle -- the last
+    /// one but this. Freed tables under a running CPU are a triple fault the
+    /// first time it misses the TLB.
+    loaded: IrqSpinLock<Option<Arc<Process>>>,
     /// Whether this CPU runs the scheduler, so threads may be queued here.
     online: AtomicBool,
     /// Whether this CPU is running a thread other than its idle thread:
@@ -67,6 +75,7 @@ impl CpuScheduler {
         Self {
             queue: IrqSpinLock::new(RunQueue::new()),
             current: IrqSpinLock::new(None),
+            loaded: IrqSpinLock::new(None),
             idle: IrqSpinLock::new(None),
             reaper: IrqSpinLock::new(Vec::new()),
             last_switch_ns: IrqSpinLock::new(0),
@@ -343,6 +352,9 @@ pub fn exit_current(code: i64) -> ! {
     if let Some(process) = thread.process() {
         process.thread_exited(&thread);
     }
+    // `schedule` does not return here: nothing on this stack is dropped
+    // after it, so the reference must go first. The scheduler holds its own.
+    drop(thread);
     schedule();
     // `schedule` will never pick a dead thread again, so this is unreachable --
     // but if the scheduler is broken, halting is better than falling through
@@ -533,6 +545,12 @@ pub fn schedule() {
             // mapped across the switch.
             unsafe { cpu::write_cr3(cr3) };
         }
+        // Now that the outgoing tables are no longer loaded, they may go
+        // (`loaded`). Dropping the last reference frees the process here,
+        // with interrupts off; its handles went at `terminate`, so that is
+        // only memory going back to the allocator.
+        let unloaded = sched.loaded.lock().replace(process);
+        drop(unloaded);
     }
 
     *sched.last_switch_ns.lock() = time::now_ns();
@@ -546,13 +564,25 @@ pub fn schedule() {
 
     match outgoing {
         Some(thread) => {
+            // SAFETY: `thread` is the thread executing this code; its saved-
+            // stack slot is written only by the switch below.
+            let saved_rsp = unsafe { thread.saved_rsp_ptr() };
             if thread.state() == ThreadState::Dead {
-                sched.reaper.lock().push(thread.clone());
+                // A dead thread never comes back to this frame, so references
+                // held in its locals would never be dropped: the thread, its
+                // kernel stack and (through them) its process would leak.
+                // `prev` and the reaper keep it alive until the switch is done
+                // and the next `schedule` on this CPU frees it.
+                sched.reaper.lock().push(thread);
+                drop(current);
+            } else {
+                drop(thread);
             }
-            // SAFETY: `thread` is the thread executing this very code, so its
-            // saved-stack slot is free; `next_rsp` is a kernel stack carrying a
-            // valid switch frame. No locks are held across the switch.
-            unsafe { crate::task::context::switch_to(thread.saved_rsp_ptr(), next_rsp) };
+            // SAFETY: `saved_rsp` is the slot of the thread executing this very
+            // code (kept alive by `prev`), so it is free; `next_rsp` is a
+            // kernel stack carrying a valid switch frame. No locks are held
+            // across the switch.
+            unsafe { crate::task::context::switch_to(saved_rsp, next_rsp) };
             // Back on this thread, possibly on a different CPU.
             finish_switch();
         }

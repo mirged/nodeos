@@ -1,0 +1,2 @@
+# Start Debian's hollywood (make run-hollywood put it in /system/linux).
+run /system/commands/linux.nxf /system/linux/usr/bin/env LANG=C.UTF-8 /usr/bin/bash /usr/bin/hollywood

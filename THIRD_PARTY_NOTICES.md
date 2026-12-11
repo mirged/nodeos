@@ -55,6 +55,9 @@ includes the result; each keeps its own license:
 - [GMP](https://gmplib.org/) 6.3.0, [MPFR](https://www.mpfr.org/) 4.2.1 and
   [MPC](https://www.multiprecision.org/mpc/) 1.3.1, linked into GCC
   (`scripts/build-gcc.sh`), LGPL-3.0-or-later
+- [mlcde](https://github.com/mirged/mlcde) (`scripts/build-mlcde.sh`), MIT,
+  with the crates it depends on under their own licenses (MIT or Apache-2.0
+  for most); its Lua 5.4 is linked in through `mlua` (MIT)
 
 A disk that carries GCC and binutils is subject to the GPL for those programs:
 whoever distributes such a disk must offer their source, which the build
@@ -79,6 +82,9 @@ upstream license, and its copyright files are in the host's
   built with the host's Go toolchain (BSD-3-Clause).
 - `tools/wl-headless` and the Wayland tests generate code from the
   `xdg-shell` protocol description in wayland-protocols (MIT).
+- `scripts/build-mlcde.sh` copies DejaVu Sans and DejaVu Sans Mono
+  (`fonts-dejavu-core`) to `/system/packages/mlcde/fonts`, under the Bitstream
+  Vera license with DejaVu changes in the public domain.
 
 Distributing such a disk means meeting those licenses, including offering the
 source of the LGPL and GPL components.

@@ -211,6 +211,8 @@ fn end(process: &Arc<Process>, code: i64) {
     let is_self = sched::current_process().is_some_and(|current| Arc::ptr_eq(&current, process));
     process.terminate(code);
     if is_self {
+        // Only a borrow here; the caller's own reference must not outlive
+        // this either (see `sys_process_exit`).
         sched::exit_current(code);
     }
 }

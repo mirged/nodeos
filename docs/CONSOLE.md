@@ -38,8 +38,10 @@ quotes accept escaped characters plus \n and \t; unquoted backslash escapes one
 character. Newlines and semicolons separate commands, and comments start only
 at word boundaries. Unfinished quotes/escapes and unsupported operators fail
 before any commands execute. Command files are UTF-8, at most 64 KiB and eight
-levels deep. This deliberately does not claim pipes, redirection, environment
-expansion, conditional execution, background jobs or a Unix process model.
+levels deep. A command ending in `&` (`mlcde &`) starts without the shell
+waiting for it; the shell numbers it as a job and says `[n] done` at the next
+prompt after it exits. A background program cannot be part of a pipeline or
+be redirected. There is no job control beyond that (no `fg`, `bg` or `jobs`).
 
 `cp` validates source and destination before truncation, refuses self-copies,
 and requires `-f` for replacement. It copies in 32 KiB chunks and checks short
@@ -68,9 +70,28 @@ reads geometry again before each command. Text size changes last for the current
 console session. Atlas regeneration uses `scripts/build-terminal-font.py` and
 system FreeType; ordinary builds need neither host fonts nor FreeType.
 
-Only SGR text styling is interpreted: normal/reset, emphasis, muted text and
-standard foreground/background colours. Incomplete SGR sequences are retained
-across IPC writes and occupy no text cells. Unknown CSI sequences are ignored.
+The text grid is a small VT100/xterm-style terminal, described exactly by
+the `nodeos` terminfo entry (`tools/terminfo/nodeos.ti`; the shell sets
+`TERM=nodeos`): cursor addressing and motion, erase in line and display,
+insert and delete of characters and lines, a scrolling region, the
+alternate screen (`?1049`), cursor visibility, saved cursor, SGR colours
+(16, 256 and direct RGB; bold, dim, reverse) and the DEC line-drawing set.
+Box-drawing and block characters are painted as rectangles, since the font
+is ASCII; other non-ASCII characters show as `?`. A newline also returns
+the carriage, so terminfo's `cud1` and `ind` are escape sequences, and the
+late wrap (`xenl`) applies in the alternate screen, where full-screen
+programs draw. Incomplete sequences are retained across IPC writes and
+occupy no text cells. Unknown sequences are ignored, and queries (device
+attributes, cursor reports) get no answer. `CONSOLE_TRY_READ_KEY` lets a
+program poll the keyboard (ncurses' timed `getch`), and `CONSOLE_STREAMS`
+tells a program which of its streams are the terminal, so that a relay
+feeding a pipe makes `isatty` false.
+A Linux program can also open a pseudo-terminal (`/dev/ptmx`, in liblx,
+`docs/MUSL.md`). A program `execve`d with a pty as its stdio is given a
+console channel like any other, served by its relay from the pty
+(`user/lx/src/relay.rs`): `CONSOLE_GET_INFO` reports the pty's window size,
+and key reads come from what the master side wrote. This is how a tmux pane
+works, with tmux itself drawing on the real console.
 Scrolling moves only the text viewport, preserving the inset margins. Cursor
 and damage rectangles use the active font's cell metrics throughout.
 

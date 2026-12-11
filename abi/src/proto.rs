@@ -170,6 +170,20 @@ pub const FS_TRUNCATE: u32 = 0x300C;
 pub const FS_RENAME: u32 = 0x300D;
 /// Make everything written so far durable before replying. Empty payload.
 pub const FS_SYNC: u32 = 0x300E;
+/// Make `path` a Unix-domain socket that connections reach. Payload: path.
+/// Handle array: the listener's endpoint, on which each connection arrives
+/// as an [`FS_SOCKET_CONNECTION`] message. The name lives in the service's
+/// memory, not on the disk: it goes on `FS_UNLINK`, or when the service
+/// restarts.
+pub const FS_BIND: u32 = 0x300F;
+/// Connect to the socket at `path`. Payload: path. Handle array: the
+/// connecting side's other endpoint, which the service hands the listener.
+/// Fails with `NotFound` for no socket there, `PeerClosed` for one nobody
+/// listens on any more.
+pub const FS_CONNECT: u32 = 0x3010;
+/// Sent (not a request) to a listener: one connection. Handle array: its
+/// endpoint.
+pub const FS_SOCKET_CONNECTION: u32 = 0x3011;
 
 /// Node kinds.
 pub mod fs_kind {
@@ -177,6 +191,8 @@ pub mod fs_kind {
     pub const FILE: u32 = 1;
     /// A directory.
     pub const DIRECTORY: u32 = 2;
+    /// A Unix-domain socket ([`super::FS_BIND`]).
+    pub const SOCKET: u32 = 3;
 }
 
 /// Reply to [`FS_OPEN`].
@@ -317,6 +333,17 @@ pub const CONSOLE_SET_FONT: u32 = 0x500A;
 /// can send it somewhere else. A server that does not know it replies with
 /// an error, and the writer falls back to [`CONSOLE_WRITE_TEXT`].
 pub const CONSOLE_WRITE_ERROR: u32 = 0x500B;
+/// [`CONSOLE_READ_KEY`] without waiting: the next queued key press, or an
+/// error reply carrying `ShouldWait` when there is none. What a program
+/// polling its keyboard with a timeout asks (ncurses' `getch` with a delay).
+pub const CONSOLE_TRY_READ_KEY: u32 = 0x500C;
+/// Which of a program's standard streams are the terminal. No payload.
+/// Reply payload: three bytes, for input, output and error, each 1 when that
+/// stream is the console itself and 0 when whoever serves the channel sends
+/// it somewhere else (a file, a pipe). The console answers all ones; a
+/// process serving another's console (`program > file`, a pipe) answers for
+/// what it does with each stream, so that `isatty` tells the truth.
+pub const CONSOLE_STREAMS: u32 = 0x500D;
 /// The signal bit (the first user bit) the console raises on its client's
 /// end of the channel when Ctrl+C is pressed and nobody is reading raw keys:
 /// whoever runs the foreground program interrupts it.
@@ -600,6 +627,293 @@ pub struct WmEvent {
     /// The button whose state changed, for [`wm_event::POINTER_BUTTON`]: one
     /// [`wm_button`] bit. Zero for every other event.
     pub button: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Window management
+// ---------------------------------------------------------------------------
+//
+// With no window manager the display shows one surface at a time, full
+// screen (the console, or the program in front). A client that sends
+// [`WM_MANAGE`] becomes the window manager, and the display turns into a
+// compositor that does what it is told:
+//
+// * every other client's surface is a *window* that starts unmapped; the
+//   manager hears of it as a [`wm_notify::MAP_REQUEST`] and decides where it
+//   goes, how big it is, whether it is shown, and what is above what;
+// * the display paints the windows in stacking order with the border the
+//   manager gave each, over a background colour, and draws the pointer;
+// * keys go to the window with the focus, except the chords the manager
+//   grabbed; buttons go to the window under the pointer, except the ones the
+//   manager grabbed, and the manager hears of every press so it can focus on
+//   click.
+//
+// This is the division X11 makes between a server and a window manager, kept
+// to what a tiling desktop needs. The manager's own surfaces (a bar, a menu)
+// are windows too, unmapped until it maps them, and never reported back to
+// it. Surface identifiers are unique across the whole display while a
+// manager runs, so one number names a window in every message. When the
+// manager's connection closes, every window goes back to full screen.
+//
+// Requests other than [`WM_MANAGE`] and [`WM_QUERY_POINTER`] are one-way:
+// send them without waiting, and the display applies them in order.
+
+/// Become the window manager. Payload: none. Reply payload: [`WmScreen`].
+/// Fails with `AlreadyExists` while another client manages the display.
+pub const WM_MANAGE: u32 = 0x6020;
+/// Place, resize, restack and border a window. Payload: [`WmConfigure`].
+///
+/// A size change replaces the window's memory object: the owner receives a
+/// [`wm_event::CONFIGURE`] carrying the new one (with the old pixels copied
+/// into its top-left corner, so nothing flashes before it redraws).
+pub const WM_WINDOW_CONFIGURE: u32 = 0x6021;
+/// Show or hide a window. Payload: [`WmWindowRef`], `value` 1 to show.
+pub const WM_WINDOW_MAP: u32 = 0x6022;
+/// Give a window the keyboard focus, or nobody (`window` 0). Payload:
+/// [`WmWindowRef`].
+pub const WM_WINDOW_FOCUS: u32 = 0x6023;
+/// Ask a window's owner to close it ([`wm_event::CLOSE`]). Payload:
+/// [`WmWindowRef`]. The shell console's window, the session, refuses this
+/// and [`WM_WINDOW_KILL`] with `AccessDenied`.
+pub const WM_WINDOW_CLOSE: u32 = 0x6024;
+/// Disconnect a window's owner from the display, taking all its windows with
+/// it. Payload: [`WmWindowRef`].
+pub const WM_WINDOW_KILL: u32 = 0x6025;
+/// Add or remove a grab. Payload: [`WmGrab`].
+pub const WM_GRAB: u32 = 0x6026;
+/// Move the pointer. Payload: [`WmPoint`].
+pub const WM_WARP_POINTER: u32 = 0x6027;
+/// Where the pointer is. Payload: none. Reply payload: [`WmPointerInfo`].
+pub const WM_QUERY_POINTER: u32 = 0x6028;
+/// The colour behind the windows. Payload: [`WmWindowRef`], `value` the
+/// `0x00RRGGBB` colour (`window` ignored).
+pub const WM_SET_BACKGROUND: u32 = 0x6029;
+
+/// Something the window manager should know, sent by the display without
+/// being asked. Payload: [`WmNotify`], followed by a window title for
+/// [`wm_notify::MAP_REQUEST`] and [`wm_notify::TITLE`].
+pub const WM_NOTIFY: u32 = 0x6030;
+
+/// Kinds of [`WmNotify`].
+pub mod wm_notify {
+    /// A client created a window and wants it shown. `w`/`h` are the size
+    /// it asked for, `client` says whose it is.
+    pub const MAP_REQUEST: u32 = 1;
+    /// A window is gone: destroyed, or its owner disconnected.
+    pub const DESTROY: u32 = 2;
+    /// A window's title changed; the new one follows the payload.
+    pub const TITLE: u32 = 3;
+    /// A grabbed key changed state. `detail` is the Linux key code
+    /// ([`super::evdev_key`]), `pressed` which way, `mods` the modifiers.
+    pub const KEY: u32 = 4;
+    /// A pointer button changed state. `detail` is the X-style button number
+    /// (1 left, 2 middle, 3 right, 4/5 wheel). `window` is the window under
+    /// the pointer (0: the background), `x`/`y` relative to its content,
+    /// `root_x`/`root_y` on the screen. With [`super::wm_notify_flags::OBSERVED`]
+    /// set the press also went to the window: the manager is only being told.
+    pub const BUTTON: u32 = 5;
+    /// The pointer moved while the manager held the pointer grab or a
+    /// grabbed button.
+    pub const MOTION: u32 = 6;
+    /// The pointer moved onto `window` (0: the background).
+    pub const ENTER: u32 = 7;
+}
+
+/// Bits of [`WmNotify::flags`].
+pub mod wm_notify_flags {
+    /// The event also went to the window; see [`super::wm_notify::BUTTON`].
+    pub const OBSERVED: u32 = 1 << 0;
+}
+
+/// Kinds of [`WmGrab`].
+pub mod wm_grab {
+    /// One chord: `mods` plus the Linux key code `code`. Reported as
+    /// [`super::wm_notify::KEY`] instead of reaching the focused window.
+    pub const KEY: u32 = 1;
+    /// One chord: `mods` plus the X-style button number `code`, anywhere on
+    /// the screen. Reported as [`super::wm_notify::BUTTON`], and the drag that
+    /// follows as [`super::wm_notify::MOTION`] until the button is released.
+    pub const BUTTON: u32 = 2;
+    /// Every key, for as long as the grab is held (a menu).
+    pub const KEYBOARD: u32 = 3;
+    /// Every pointer event, for as long as the grab is held (a drag).
+    pub const POINTER: u32 = 4;
+    /// Report every button press on a window as an observed
+    /// [`super::wm_notify::BUTTON`] (click to focus). `code`/`mods` unused.
+    pub const OBSERVE_CLICKS: u32 = 5;
+}
+
+/// Bits of [`WmConfigure::mask`]: which fields to apply.
+pub mod wm_configure {
+    /// Apply `x`.
+    pub const X: u32 = 1 << 0;
+    /// Apply `y`.
+    pub const Y: u32 = 1 << 1;
+    /// Apply `width`.
+    pub const WIDTH: u32 = 1 << 2;
+    /// Apply `height`.
+    pub const HEIGHT: u32 = 1 << 3;
+    /// Apply `border_width`.
+    pub const BORDER_WIDTH: u32 = 1 << 4;
+    /// Apply `border_color`.
+    pub const BORDER_COLOR: u32 = 1 << 5;
+    /// Put the window above every other.
+    pub const RAISE: u32 = 1 << 6;
+    /// Put the window below every other.
+    pub const LOWER: u32 = 1 << 7;
+}
+
+/// Reply to [`WM_MANAGE`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WmScreen {
+    /// Screen width in pixels.
+    pub width: u32,
+    /// Screen height in pixels.
+    pub height: u32,
+}
+
+/// Payload of [`WM_WINDOW_CONFIGURE`]. `x`/`y` are where the window's outer
+/// edge (its border) goes; `width`/`height` are its content.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WmConfigure {
+    /// The window.
+    pub window: u32,
+    /// See [`wm_configure`].
+    pub mask: u32,
+    /// Left edge of the border, on the screen.
+    pub x: i32,
+    /// Top edge of the border, on the screen.
+    pub y: i32,
+    /// Content width in pixels.
+    pub width: u32,
+    /// Content height in pixels.
+    pub height: u32,
+    /// Border thickness in pixels.
+    pub border_width: u32,
+    /// Border colour, `0x00RRGGBB`.
+    pub border_color: u32,
+}
+
+/// Names a window, with one value whose meaning the request gives.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WmWindowRef {
+    /// The window.
+    pub window: u32,
+    /// What the request says it means.
+    pub value: u32,
+}
+
+/// Payload of [`WM_GRAB`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WmGrab {
+    /// See [`wm_grab`].
+    pub kind: u32,
+    /// 1 to take the grab, 0 to release it. For [`wm_grab::KEY`] and
+    /// [`wm_grab::BUTTON`], 2 releases every grab of that kind.
+    pub take: u32,
+    /// [`wm_mod`] bits.
+    pub mods: u32,
+    /// Key code or button number.
+    pub code: u32,
+}
+
+/// Payload of [`WM_WARP_POINTER`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WmPoint {
+    /// Screen X.
+    pub x: i32,
+    /// Screen Y.
+    pub y: i32,
+}
+
+/// Reply to [`WM_QUERY_POINTER`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WmPointerInfo {
+    /// Screen X.
+    pub x: i32,
+    /// Screen Y.
+    pub y: i32,
+    /// [`wm_button`] bits.
+    pub buttons: u32,
+    /// The window under the pointer, 0 for none.
+    pub window: u32,
+    /// [`wm_mod`] bits.
+    pub mods: u32,
+    /// Padding.
+    pub _reserved: u32,
+}
+
+/// Payload of [`WM_NOTIFY`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WmNotify {
+    /// See [`wm_notify`].
+    pub kind: u32,
+    /// The window it is about.
+    pub window: u32,
+    /// The connection the window belongs to, for [`wm_notify::MAP_REQUEST`].
+    pub client: u32,
+    /// See [`wm_notify_flags`].
+    pub flags: u32,
+    /// Pointer X relative to the window's content.
+    pub x: i32,
+    /// Pointer Y relative to the window's content.
+    pub y: i32,
+    /// Width, for [`wm_notify::MAP_REQUEST`].
+    pub w: u32,
+    /// Height, for [`wm_notify::MAP_REQUEST`].
+    pub h: u32,
+    /// Pointer X on the screen.
+    pub root_x: i32,
+    /// Pointer Y on the screen.
+    pub root_y: i32,
+    /// [`wm_mod`] bits.
+    pub mods: u32,
+    /// [`wm_button`] bits held down.
+    pub buttons: u32,
+    /// Key code or button number.
+    pub detail: u32,
+    /// 1 for a press, 0 for a release.
+    pub pressed: u32,
+}
+
+/// A PS/2 set 1 make code as a Linux key code: what `wl_keyboard.key`
+/// carries, and what X key codes are minus 8. Unprefixed codes up to F12 are
+/// the same numbers; `0xE0`-prefixed ones need the table. 0: no such key.
+pub fn evdev_key(scancode: u8, extended: bool) -> u32 {
+    if !extended {
+        return match scancode {
+            0x01..=0x58 => scancode as u32,
+            _ => 0,
+        };
+    }
+    match scancode {
+        0x1C => 96,  // KP Enter
+        0x1D => 97,  // Right Ctrl
+        0x35 => 98,  // KP /
+        0x37 => 99,  // Print Screen
+        0x38 => 100, // Right Alt
+        0x47 => 102, // Home
+        0x48 => 103, // Up
+        0x49 => 104, // Page Up
+        0x4B => 105, // Left
+        0x4D => 106, // Right
+        0x4F => 107, // End
+        0x50 => 108, // Down
+        0x51 => 109, // Page Down
+        0x52 => 110, // Insert
+        0x53 => 111, // Delete
+        0x5B => 125, // Left Meta
+        0x5C => 126, // Right Meta
+        0x5D => 127, // Menu
+        _ => 0,
+    }
 }
 
 // ---------------------------------------------------------------------------

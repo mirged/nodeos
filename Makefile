@@ -81,8 +81,8 @@ QEMU_FLAGS   := -machine q35 -cpu $(QEMU_CPU) -smp $(QEMU_SMP) -m $(QEMU_MEM) \
                 -netdev user,id=net0 -device e1000,netdev=net0 \
                 -drive file=$(DISK),if=virtio,format=raw
 
-.PHONY: all build kernel tools user modules iso disk run debug sysroot lx lx-apps curl kirc gcc demo-video \
-        test test-fs test-apps test-video test-cc test-edit test-audio test-shell test-shell-parser test-fat-read test-terminal test-doom-libc test-lua test-linux test-gl \
+.PHONY: all build kernel tools user modules iso disk run run-hollywood run-vm test-vm debug sysroot lx lx-apps curl kirc mlcde gcc demo-video \
+        test test-fs test-apps test-video test-cc test-edit test-audio test-shell test-desktop test-shell-parser test-fat-read test-terminal test-doom-libc test-lua test-linux test-gl \
         test-net test-curl test-kirc test-gcc \
         test-shell-features test-editor test-nodefs stress test-stress \
         fmt clippy clean help
@@ -94,6 +94,38 @@ build: iso disk
 
 run: $(ISO) $(DISK)
 	$(QEMU) $(QEMU_ACCEL) $(QEMU_FLAGS) -cdrom $(ISO) -serial stdio
+
+# The same, with Debian's hollywood and what it runs (tmux, htop, cmatrix,
+# ...) copied from this host into /system/linux (scripts/build-hollywood.sh;
+# `sudo apt install hollywood apg atop bmon ccze cmatrix errno jp2a tree`).
+# In NodeOS, start it with `source hollywood` (tools/hollywood/hollywood:
+#   run /system/commands/linux.nxf /system/linux/usr/bin/env LANG=C.UTF-8 /usr/bin/bash /usr/bin/hollywood).
+HOLLYWOOD_ROOT := $(BUILD)/linux-root-hollywood
+# Its panes fork all the time, and fork copies a process whole (there is no
+# copy-on-write yet): it uses about 800 MiB, more than `run`'s 512.
+HOLLYWOOD_MEM  ?= 2G
+run-hollywood: lx-apps $(ISO) $(DISK) $(HOLLYWOOD_ROOT)/usr/bin/hollywood
+	$(DISKTOOL) put $(DISK) $(LX_DIR)/*.nxf /system/commands/
+	$(DISKTOOL) mkdir $(DISK) /system/linux
+	$(DISKTOOL) put $(DISK) $(HOLLYWOOD_ROOT)/* /system/linux/
+	$(DISKTOOL) put $(DISK) tools/hollywood/hollywood /home/hollywood
+	@echo 'run-hollywood: in NodeOS, type:  source hollywood'
+	$(QEMU) $(QEMU_ACCEL) $(subst -m $(QEMU_MEM),-m $(HOLLYWOOD_MEM),$(QEMU_FLAGS)) -cdrom $(ISO) -serial stdio
+
+# A Linux kernel as a guest under NodeOS's hypervisor (docs/VM.md): this
+# host's kernel and a busybox initramfs in /system/vm; type `vm` at the
+# shell. Needs KVM with nested virtualization on the host.
+VM_FILES := $(BUILD)/vm/vmlinuz $(BUILD)/vm/initrd.gz
+VM_MEM   ?= 2G
+run-vm: $(ISO) $(DISK) $(VM_FILES)
+	$(DISKTOOL) mkdir $(DISK) /system/vm
+	$(DISKTOOL) put $(DISK) $(VM_FILES) /system/vm/
+	$(QEMU) -accel kvm $(subst -m $(QEMU_MEM),-m $(VM_MEM),$(QEMU_FLAGS)) -cdrom $(ISO) -serial stdio
+$(VM_FILES): scripts/build-vm-initrd.sh
+	scripts/build-vm-initrd.sh
+
+$(HOLLYWOOD_ROOT)/usr/bin/hollywood: scripts/build-hollywood.sh
+	LINUX_ROOT=$(abspath $(HOLLYWOOD_ROOT)) scripts/build-hollywood.sh
 
 # --- Build artifacts --------------------------------------------------------
 
@@ -118,13 +150,13 @@ modules: tools user
 		--stack 256K --heap 4M --max-memory 64M
 	$(NXFPACK) $(USER_DIR)/display -o $(MODULE_DIR)/display.nxf --name display --service --strict \
 		--cap DISPLAY --cap INPUT --cap CHANNEL --cap MEMORY \
-		--stack 256K --heap 4M --max-memory 64M
+		--stack 256K --heap 4M --max-memory 512M
 	$(NXFPACK) $(USER_DIR)/console -o $(MODULE_DIR)/console.nxf --name console --service --strict \
 		--cap CHANNEL --cap MEMORY \
 		--stack 256K --heap 4M --max-memory 32M
 	$(NXFPACK) $(USER_DIR)/shell -o $(MODULE_DIR)/shell.nxf --name shell --service --strict \
 		--cap PROCESS --cap LOAD --cap DEBUG --cap CHANNEL --cap MEMORY --cap CLOCK \
-		--cap FILE_READ --cap FILE_WRITE --cap FILE_CREATE --cap AUDIO --cap NETWORK \
+		--cap FILE_READ --cap FILE_WRITE --cap FILE_CREATE --cap AUDIO --cap NETWORK --cap VIRTUALIZE \
 		--stack 256K --heap 4M --max-memory 16M
 	$(NXFPACK) $(USER_DIR)/audio -o $(MODULE_DIR)/audio.nxf --name audio --service --strict \
 		--cap AUDIO --cap DEVICE --cap CHANNEL --cap MEMORY --cap CLOCK \
@@ -159,6 +191,9 @@ modules: tools user
 	$(NXFPACK) $(USER_DIR)/netprobe -o $(MODULE_DIR)/netprobe.nxf --name netprobe \
 		--cap CHANNEL --cap MEMORY --cap NETWORK \
 		--stack 256K --heap 2M --max-memory 8M
+	$(NXFPACK) $(USER_DIR)/vm -o $(MODULE_DIR)/vm.nxf --name vm \
+		--cap CHANNEL --cap MEMORY --cap CLOCK --cap FILE_READ --cap VIRTUALIZE \
+		--stack 256K --heap 64M --max-memory 4G
 
 # --- Linux programs: musl over liblx -----------------------------------------
 
@@ -173,7 +208,9 @@ $(SYSROOT)/lib/libc.a: scripts/build-musl.sh $(shell find user/lx/musl -type f)
 # memcpy and friends -- is local, so musl's string functions win and a
 # program with a Rust runtime of its own (a std program) links without
 # duplicate symbols.
-LX_EXPORTS := _start __lx_syscall __lx_clone __lx_clone_resume __lx_unmapself __lx_enter_linux
+LX_EXPORTS := _start __lx_syscall __lx_clone __lx_clone_resume __lx_unmapself __lx_enter_linux \
+  __nodeos_display __nodeos_handle_fd __nodeos_send __nodeos_call __nodeos_receive \
+  __nodeos_map __nodeos_unmap __nodeos_close
 lx: user
 	@mkdir -p $(LX_DIR)
 	ld -r --whole-archive $(USER_DIR)/liblx.a -o $(LX_DIR)/liblx.o
@@ -195,6 +232,14 @@ curl: sysroot lx tools
 # it on the disk as /system/commands/kirc.nxf.
 kirc: sysroot lx tools
 	scripts/build-kirc.sh $(NXFPACK)
+
+# mlcde, the Lua-scriptable desktop, as NodeOS's window manager
+# (docs/MLCDE.md), and the DejaVu fonts it draws with. Once built, `make` puts
+# it on the disk as /system/commands/mlcde.nxf and the fonts in
+# /system/packages/mlcde/fonts.
+# MLCDE_SRC=/path/to/mlcde builds a local checkout.
+mlcde: sysroot lx tools
+	scripts/build-mlcde.sh $(NXFPACK)
 
 # GCC 14 and binutils 2.43 that run on NodeOS, installed under /gcc on the
 # disk (docs/GCC.md). Not part of `make`: the first build fetches GCC and
@@ -256,6 +301,11 @@ endif
 	@if ls $(LX_DIR)/*.nxf >/dev/null 2>&1; then \
 	  $(DISKTOOL) put $(DISK) $(LX_DIR)/*.nxf /system/commands/; \
 	  echo "disk: packaged Linux programs: $$(cd $(LX_DIR) && echo *.nxf)"; \
+	fi
+	@if ls $(BUILD)/fonts/*.ttf >/dev/null 2>&1; then \
+	  $(DISKTOOL) mkdir $(DISK) /system/packages/mlcde/fonts; \
+	  $(DISKTOOL) put $(DISK) $(BUILD)/fonts/*.ttf /system/packages/mlcde/fonts/; \
+	  echo "disk: packaged fonts: $$(cd $(BUILD)/fonts && echo *.ttf)"; \
 	fi
 	@if [ -f "$(DOOM_WAD)" ]; then \
 	  $(DISKTOOL) mkdir $(DISK) /system/packages/doom; \
@@ -383,6 +433,12 @@ test-video: $(ISO) $(DISK)
 	@scripts/run-video-test.sh
 
 # Shell workflows and fullscreen foreground applications, driven through QEMU.
+# Boot Linux under the hypervisor and read its output back (docs/VM.md).
+test-vm: $(ISO) $(DISK) $(VM_FILES)
+	$(DISKTOOL) mkdir $(DISK) /system/vm
+	$(DISKTOOL) put $(DISK) $(VM_FILES) /system/vm/
+	@DISK=$(abspath $(DISK)) scripts/run-vm-test.sh
+
 test-shell: $(ISO) $(DISK)
 	@python3 scripts/shell-test.py
 
@@ -396,6 +452,13 @@ test-editor:
 	@mkdir -p $(BUILD)
 	rustc --edition=2021 --test user/edit/src/units.rs -o $(BUILD)/editor-test
 	@$(BUILD)/editor-test
+
+# mlcde as the window manager (docs/MLCDE.md): started from the shell with
+# `&`, it tiles the console and doom, runs a program from its launcher and
+# closes a window. Needs `make mlcde` first.
+test-desktop: $(ISO) $(DISK)
+	@test -f $(LX_DIR)/mlcde.nxf || { echo "test-desktop: run 'make mlcde' first" >&2; exit 1; }
+	@python3 scripts/desktop-test.py $(DISK)
 
 test-shell-parser:
 	@mkdir -p $(BUILD)
@@ -464,6 +527,8 @@ help:
 	  '' \
 	  '  make          Build the kernel, userspace, ISO and disk' \
 	  '  make run      Boot the full-screen shell in QEMU' \
+	  '  make run-hollywood  Boot with Debian'"'"'s hollywood (tmux and its widgets) in /system/linux' \
+	  '  make run-vm        Boot with a Linux guest ready: type vm (KVM with nesting; docs/VM.md)' \
 	  '' \
 	  'Debug and CI' \
 	  '  make debug         Boot and wait for GDB on :1234' \
@@ -473,6 +538,7 @@ help:
 	  '  make test-cc       Compile and run a C program with cc' \
 	  '  make test-lua      Run Lua 5.4 and a C program built against musl' \
 	  '  make test-linux    Run unmodified Linux binaries (static and dynamic glibc, C++, Go)' \
+	  '  make test-vm       Boot Linux as a guest under the hypervisor and type at its shell' \
 	  '  make test-gl       Draw with OpenGL (Mesa llvmpipe) on Wayland and check the picture' \
 	  '  make lx-apps       Build the Linux programs (musl + liblx) into build/lx' \
 	  '  make curl          Build curl from upstream source into build/lx' \

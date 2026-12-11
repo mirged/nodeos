@@ -23,6 +23,7 @@ pub mod arch;
 pub mod boot;
 pub mod drivers;
 pub mod entropy;
+pub mod hv;
 pub mod ipc;
 pub mod launch;
 pub mod loader;

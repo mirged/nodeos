@@ -5,7 +5,7 @@
 ├── system/                 the installed system. The build writes it; programs only read it.
 │   ├── boot/               the boot set: init, fs, console, display, audio, net, shell
 │   ├── commands/           one .nxf per command the shell runs by name ($PATH)
-│   ├── packages/<name>/    software made of more than one file: gcc/, doom/
+│   ├── packages/<name>/    software made of more than one file: gcc/, doom/, mlcde/
 │   ├── linux/              a Linux root for unmodified Linux binaries (only on disks that need one)
 │   └── docs/               this documentation
 ├── home/                   your files. $HOME, and where the shell starts.

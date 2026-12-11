@@ -43,9 +43,25 @@ pub static TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 
 /// The display connection the shell gave this program (`start.rs`).
 static DISPLAY: AtomicU32 = AtomicU32::new(0);
+/// The same connection, kept when the program takes it for itself
+/// (`native.rs`): the program's children still connect through it.
+static SESSION: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_display(handle: u32) {
     DISPLAY.store(handle, Ordering::Relaxed);
+    SESSION.store(handle, Ordering::Relaxed);
+}
+
+/// Hand the display connection to the program, and stop serving Wayland on
+/// it.
+pub fn take_display() -> u32 {
+    DISPLAY.store(0, Ordering::Relaxed);
+    SESSION.load(Ordering::Relaxed)
+}
+
+/// The display connection, for starting programs that draw. 0: none.
+pub fn session_display() -> u32 {
+    SESSION.load(Ordering::Relaxed)
 }
 
 /// The globals offered: name (index + 1), interface, version.
@@ -685,7 +701,7 @@ fn input_event(c: &mut Compositor, out: &mut Events, event: &proto::WmEvent, mov
     let time = (libnode::clock_ns() / 1_000_000) as u32;
     match event.kind {
         wm_event::KEY if c.input.entered => {
-            let key = evdev_key(event.scancode, event.extended != 0);
+            let key = proto::evdev_key(event.scancode, event.extended != 0);
             if key == 0 {
                 return;
             }
@@ -802,39 +818,6 @@ fn xkb_modifiers(modifiers: u32) -> u32 {
         }
     }
     mask
-}
-
-/// A PS/2 set 1 make code as a Linux key code (what `wl_keyboard.key`
-/// carries). Unprefixed codes up to F12 are the same numbers; `0xE0` ones
-/// need the table. 0: no such key.
-fn evdev_key(scancode: u8, extended: bool) -> u32 {
-    if !extended {
-        return match scancode {
-            0x01..=0x58 => scancode as u32,
-            _ => 0,
-        };
-    }
-    match scancode {
-        0x1C => 96,  // KP Enter
-        0x1D => 97,  // Right Ctrl
-        0x35 => 98,  // KP /
-        0x37 => 99,  // Print Screen
-        0x38 => 100, // Right Alt
-        0x47 => 102, // Home
-        0x48 => 103, // Up
-        0x49 => 104, // Page Up
-        0x4B => 105, // Left
-        0x4D => 106, // Right
-        0x4F => 107, // End
-        0x50 => 108, // Down
-        0x51 => 109, // Page Down
-        0x52 => 110, // Insert
-        0x53 => 111, // Delete
-        0x5B => 125, // Left Meta
-        0x5C => 126, // Right Meta
-        0x5D => 127, // Menu
-        _ => 0,
-    }
 }
 
 // ---------------------------------------------------------------------------

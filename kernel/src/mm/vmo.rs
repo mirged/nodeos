@@ -212,6 +212,52 @@ impl Vmo {
         Ok(Some(pfn))
     }
 
+    /// A private copy of an anonymous object: the same size, with a copy of
+    /// every committed page (uncommitted pages stay uncommitted, so a large
+    /// reservation costs nothing). What `fork` gives the child.
+    pub fn duplicate(&self) -> Result<Arc<Self>, VmoError> {
+        if self.kind != VmoKind::Anonymous {
+            return Err(VmoError::WrongKind);
+        }
+        // Hold a reference to each frame while copying outside the lock: a
+        // copy of many megabytes must not run with interrupts off.
+        let (size, committed): (u64, Vec<(usize, Pfn)>) = {
+            let inner = self.inner.lock();
+            let committed = inner
+                .pages
+                .iter()
+                .enumerate()
+                .filter_map(|(index, page)| page.map(|pfn| (index, pfn)))
+                .collect::<Vec<_>>();
+            for &(_, pfn) in &committed {
+                phys::incref(pfn);
+            }
+            (inner.size, committed)
+        };
+        let copy = Self::new_anonymous(size, self.resizable);
+        let result = copy.and_then(|copy| {
+            for &(index, pfn) in &committed {
+                let frame = phys::alloc_zeroed().ok_or(VmoError::OutOfMemory)?;
+                // SAFETY: both frames are live (one referenced above, one just
+                // allocated) and reachable through the direct map.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        phys::phys_to_virt(phys::pfn_to_phys(pfn)) as *const u8,
+                        phys::phys_to_virt(phys::pfn_to_phys(frame)) as *mut u8,
+                        PAGE_SIZE,
+                    );
+                }
+                phys::set_flags(frame, phys::FrameFlags::VMO);
+                copy.inner.lock().pages[index] = Some(frame);
+            }
+            Ok(copy)
+        });
+        for &(_, pfn) in &committed {
+            phys::decref(pfn);
+        }
+        result
+    }
+
     /// Give up page `index` of an anonymous object: it reads as zeros again
     /// the next time it is committed. Other kinds keep their pages.
     pub fn discard_page(&self, index: usize) {

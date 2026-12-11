@@ -27,6 +27,8 @@ struct Session {
     vars: Vec<Variable>,
     /// Exit status of the last command, `$?`: 0 is success.
     status: i32,
+    /// Programs started with `&`: job number, command, process.
+    jobs: Vec<(u32, String, Process)>,
 }
 struct Variable {
     name: String,
@@ -85,6 +87,7 @@ fn run(mut env: Env) -> i32 {
         history: Vec::new(),
         vars: Vec::new(),
         status: 0,
+        jobs: Vec::new(),
     };
     for (name, value) in [("PATH", COMMANDS), ("HOME", HOME), ("PWD", HOME), ("TERM", "nodeos"), ("SHELL", "/system/boot/shell.nxf")] {
         session.set_var(name, value, true);
@@ -95,6 +98,7 @@ fn run(mut env: Env) -> i32 {
     );
     println!("shell: ready (fullscreen)");
     loop {
+        reap_jobs(&mut session);
         let path = String::from(session.var("PATH").unwrap_or(COMMANDS));
         let line = lineedit::read_line(
             &session.console,
@@ -274,9 +278,21 @@ fn run_command(s: &mut Session, command: &syntax::Command, depth: usize) -> Stri
     if is_builtin(&name) {
         s.status = run_builtin(s, &args, &redirects, depth, false);
     } else {
-        s.status = run_program(s, &args, &assignments, &redirects);
+        s.status = run_program(s, &args, &assignments, &redirects, command.background);
     }
     name
+}
+
+/// Say which background jobs have finished, and forget them.
+fn reap_jobs(s: &mut Session) {
+    s.jobs.retain(|(number, command, process)| {
+        let Ok(info) = process.handle().query() else { return false };
+        if info.signals & Signals::PROCESS_TERMINATED.0 == 0 {
+            return true;
+        }
+        console_text(&s.console, &format!("[{number}] done ({}) {command}\n", info.exit_code));
+        false
+    });
 }
 
 /// Run a built-in, capturing its output for `>`/`>>`. Returns its status.
@@ -562,6 +578,7 @@ fn run_program(
     args: &[String],
     assignments: &[(String, String)],
     redirects: &[(RedirectKind, String)],
+    background: bool,
 ) -> i32 {
     let name = args[0].as_str();
     let (program, arguments) = if name == "run" {
@@ -585,6 +602,39 @@ fn run_program(
     }
     let environment: Vec<&str> = environment.iter().map(String::as_str).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    if background {
+        if !redirects.is_empty() {
+            fail(&s.console, "A background program (&) writes to the screen; it cannot be redirected.\n");
+            return 2;
+        }
+        let started = libnode::session::launch(
+            &s.console,
+            files,
+            s.display.as_ref(),
+            s.audio.as_ref(),
+            s.network.as_ref(),
+            &path,
+            &arguments,
+            &environment,
+        );
+        return match started {
+            Ok(process) => {
+                let number = s.jobs.iter().map(|job| job.0).max().unwrap_or(0) + 1;
+                console_text(&s.console, &format!("[{number}] {}\n", args.join(" ")));
+                println!("shell: background {path} as job {number}");
+                s.jobs.push((number, args.join(" "), process));
+                0
+            }
+            Err(libnode::Error::NotFound) if name != "run" && !name.contains('/') => {
+                console_text(&s.console, &format!("\x1b[31mUnknown command: {program}.\x1b[0m  Type help or press Tab.\n"));
+                127
+            }
+            Err(error) => {
+                show_error(&s.console, program, error);
+                if error == libnode::Error::NotFound { 127 } else { 126 }
+            }
+        };
+    }
     let launched = if redirects.is_empty() {
         clear_interrupt(&s.console);
         libnode::session::launch(

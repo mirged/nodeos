@@ -68,6 +68,10 @@ pub enum ObjectType {
     Namespace,
     /// A resource-accounting group holding processes and other jobs.
     Job,
+    /// A guest physical address space, for hardware virtualization.
+    Guest,
+    /// A virtual CPU in a guest.
+    Vcpu,
 }
 
 impl ObjectType {
@@ -84,6 +88,8 @@ impl ObjectType {
             Self::Device => "device",
             Self::Namespace => "namespace",
             Self::Job => "job",
+            Self::Guest => "guest",
+            Self::Vcpu => "vcpu",
         }
     }
 }

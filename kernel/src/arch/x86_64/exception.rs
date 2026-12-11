@@ -204,12 +204,26 @@ fn handle_exception(frame: &mut TrapFrame, page_fault: Option<(u64, PageFaultErr
             kprintln!("{frame}");
 
             // Execute the traitor!
-            proc.terminate(-11); 
-            crate::sched::schedule(); 
+            proc.terminate(-11);
+            // The thread is dead and `schedule` will not come back to this
+            // frame: drop the reference first, or the process leaks.
+            drop(proc);
+            crate::sched::schedule();
 
             // Return cleanly -- the assembly exit stub / scheduler will 
             // swap to the next runnable context!
             return;
+        }
+        // A user thread whose process is already gone (freed while the
+        // thread was still on a CPU): the thread goes, not the kernel.
+        if crate::sched::current_thread().is_some() {
+            kprintln!();
+            error!("fatal exception in user mode in a thread with no process; ending the thread");
+            kprintln!("  vector {vector} -- {}", vector_name(vector));
+            if let Some((address, err)) = page_fault {
+                kprintln!("  faulting address {address:#018x} ({err})");
+            }
+            crate::sched::exit_current(-11);
         }
     }
 

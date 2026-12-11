@@ -24,6 +24,12 @@ impl Process {
         Ok(Self { handle: Handle::from_raw(HandleValue(value as u32)) })
     }
 
+    /// Adopt a process handle this program already holds (one it made with
+    /// `process_create` itself, as a `fork` does).
+    pub const fn from_handle(handle: Handle) -> Self {
+        Self { handle }
+    }
+
     /// The process capability.
     pub fn handle(&self) -> &Handle {
         &self.handle

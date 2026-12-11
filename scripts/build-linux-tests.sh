@@ -8,6 +8,7 @@
 #   build/linux-tests/cpp                C++: libstdc++, threads, exceptions
 #   build/linux-tests/bigmem             5 GiB touched from 4 threads
 #   build/linux-tests/avx                YMM state across context switches
+#   build/linux-tests/ipc                Unix sockets and ptys across fork
 #   build/linux-tests/wlshm              a Wayland wl_shm client
 #   build/linux-tests/eglgl              OpenGL through EGL on Wayland (make test-gl)
 #   build/linux-tests/hello-go           Go, if `go` is installed
@@ -27,6 +28,7 @@ gcc -O2 -o "$out/hello-dynamic" "$src/hello.c" -lpthread
 g++ -O2 -o "$out/cpp" "$src/cpp.cc" -pthread
 gcc -O2 -o "$out/bigmem" "$src/bigmem.c" -lpthread
 gcc -O2 -o "$out/avx" "$src/avx.c" -lpthread
+gcc -O2 -o "$out/ipc" "$src/ipc.c" -lutil
 xdg_shell=$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml
 mkdir -p "$out/gen"
 wayland-scanner client-header "$xdg_shell" "$out/gen/xdg-shell-client-protocol.h"
@@ -34,7 +36,9 @@ wayland-scanner private-code "$xdg_shell" "$out/gen/xdg-shell-protocol.c"
 gcc -O2 -I"$out/gen" -o "$out/wlshm" "$src/wlshm.c" "$out/gen/xdg-shell-protocol.c" $(pkg-config --cflags --libs wayland-client)
 gcc -O2 -I"$out/gen" -o "$out/eglgl" "$src/eglgl.c" "$out/gen/xdg-shell-protocol.c" \
     $(pkg-config --cflags --libs wayland-client wayland-egl egl gl) -lm
-"$root/scripts/build-linux-root.sh" "$out/hello-dynamic" "$out/cpp" "$out/bigmem" "$out/wlshm" /usr/bin/ls /usr/bin/sort /usr/bin/sha256sum
+"$root/scripts/build-linux-root.sh" "$out/hello-dynamic" "$out/ipc" "$out/cpp" "$out/bigmem" "$out/wlshm" /usr/bin/ls /usr/bin/sort /usr/bin/sha256sum \
+    /usr/bin/bash /usr/bin/tr /usr/bin/wc /usr/bin/sleep
+cp "$src/fork.sh" "$out/fork.sh"
 printf 'tanks\nplanes\nships\ninfantry\n' > "$out/words.txt"
 
 if command -v go >/dev/null 2>&1; then

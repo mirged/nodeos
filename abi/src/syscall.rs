@@ -142,11 +142,37 @@ pub enum Syscall {
     /// `memory_discard(space, address, len)`: the pages of a private range
     /// are thrown away and read back as zeros (Linux `MADV_DONTNEED`).
     MemoryDiscard = 50,
+    /// `process_clone_into(child) -> status`: make a fresh child (created,
+    /// not yet started, empty) a copy of the caller: its private memory
+    /// copied, its shared and device memory shared, its handles duplicated
+    /// at the same values, its upcall entry and native range the same. The
+    /// caller then starts a thread in it. This is what a userspace `fork`
+    /// is built on; it grants nothing the caller does not already hold.
+    ProcessCloneInto = 51,
+
+    // ---- Hardware virtualization ---------------------------------------------
+    /// `guest_create() -> handle`: an empty guest physical address space.
+    /// Needs the `VIRTUALIZE` capability class.
+    GuestCreate = 52,
+    /// `guest_map(guest, vmo, vmo_offset, gpa, len) -> status`: back a range
+    /// of guest physical memory with a memory object the caller holds with
+    /// read and write rights.
+    GuestMap = 53,
+    /// `vcpu_create(guest) -> handle`: a virtual CPU in a guest.
+    VcpuCreate = 54,
+    /// `vcpu_run(vcpu, run_ptr) -> status`: enter the guest until something
+    /// needs the caller, described in the [`crate::types::VcpuRun`] at
+    /// `run_ptr`.
+    VcpuRun = 55,
+    /// `vcpu_get_state(vcpu, state_ptr)`: read the segment and control state.
+    VcpuGetState = 56,
+    /// `vcpu_set_state(vcpu, state_ptr)`: replace it.
+    VcpuSetState = 57,
 }
 
 impl Syscall {
     /// Highest implemented syscall number.
-    pub const MAX: u64 = Self::MemoryDiscard as u64;
+    pub const MAX: u64 = Self::VcpuSetState as u64;
 
     /// Decode a raw syscall number.
     pub const fn from_u64(value: u64) -> Option<Self> {
@@ -205,7 +231,14 @@ impl Syscall {
             47 => Self::CpuCount,
             48 => Self::MemoryQuery,
             49 => Self::MemoryStats,
-            _ => Self::MemoryDiscard,
+            50 => Self::MemoryDiscard,
+            51 => Self::ProcessCloneInto,
+            52 => Self::GuestCreate,
+            53 => Self::GuestMap,
+            54 => Self::VcpuCreate,
+            55 => Self::VcpuRun,
+            56 => Self::VcpuGetState,
+            _ => Self::VcpuSetState,
         })
     }
 
@@ -263,6 +296,13 @@ impl Syscall {
             Self::MemoryQuery => "memory_query",
             Self::MemoryStats => "memory_stats",
             Self::MemoryDiscard => "memory_discard",
+            Self::ProcessCloneInto => "process_clone_into",
+            Self::GuestCreate => "guest_create",
+            Self::GuestMap => "guest_map",
+            Self::VcpuCreate => "vcpu_create",
+            Self::VcpuRun => "vcpu_run",
+            Self::VcpuGetState => "vcpu_get_state",
+            Self::VcpuSetState => "vcpu_set_state",
         }
     }
 }

@@ -49,6 +49,13 @@ impl Decoder {
         self.pointer
     }
 
+    /// Put the pointer somewhere else (the window manager asked), keeping
+    /// the buttons.
+    pub fn warp(&mut self, x: i32, y: i32) {
+        self.pointer.x = x.clamp(0, self.width - 1);
+        self.pointer.y = y.clamp(0, self.height - 1);
+    }
+
     /// Take one byte from the device. Returns the pointer once a packet is
     /// complete.
     pub fn feed(&mut self, byte: u8) -> Option<Pointer> {

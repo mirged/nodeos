@@ -235,6 +235,7 @@ pub fn capability_class(name: &str) -> Option<u32> {
         ("LOAD", 14),
         ("INPUT", 15),
         ("DISPLAY", 16),
+        ("VIRTUALIZE", 17),
     ]);
     table.get(name).copied()
 }

@@ -214,6 +214,13 @@ fn serve(
     // Standard error is redirected with standard output, as it always was
     // here, and shown as plain text otherwise.
     let kind = if request.kind == proto::CONSOLE_WRITE_ERROR { proto::CONSOLE_WRITE_TEXT } else { request.kind };
+    if kind == proto::CONSOLE_STREAMS {
+        // Standard error goes where standard output goes.
+        let out = u8::from(output.is_none() && captured.is_none());
+        let reply = Message::new(proto::reply_kind(kind)).with_payload(&[u8::from(input.is_none()), out, out]);
+        let _ = served.reply(&request, reply);
+        return;
+    }
     let reply = match (kind, output, input) {
         (proto::CONSOLE_WRITE_TEXT, Some(output), _) => {
             let mut status = Ok(());

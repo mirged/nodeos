@@ -187,6 +187,7 @@ fn dispatch(syscall: Syscall, args: &Args, frame: &mut TrapFrame) -> Result<i64,
             Ok(0)
         }
         Syscall::ProcessKill => sys_process_kill(args),
+        Syscall::ProcessCloneInto => sys_process_clone_into(args),
         Syscall::ClockRealtime => Ok(time::realtime_ns() as i64),
         Syscall::Entropy => sys_entropy(args),
 
@@ -227,6 +228,21 @@ fn dispatch(syscall: Syscall, args: &Args, frame: &mut TrapFrame) -> Result<i64,
             Ok((pages * 4096) as i64)
         }
         Syscall::ThreadGetFsBase => Ok(sched::current_thread().ok_or(Error::BadState)?.fs_base() as i64),
+        Syscall::GuestCreate => sys_guest_create(),
+        Syscall::GuestMap => sys_guest_map(args),
+        Syscall::VcpuCreate => sys_vcpu_create(args),
+        Syscall::VcpuRun => sys_vcpu_run(args),
+        Syscall::VcpuGetState => {
+            let vcpu = vcpu_of(args.a0, Rights::READ)?;
+            uaccess::write_struct(args.a1, &vcpu.get_state()?)?;
+            Ok(0)
+        }
+        Syscall::VcpuSetState => {
+            let vcpu = vcpu_of(args.a0, Rights::WRITE)?;
+            let state = uaccess::read_struct::<nodeos_abi::types::VcpuState>(args.a1)?;
+            vcpu.set_state(&state)?;
+            Ok(0)
+        }
         Syscall::ThreadSetAltStack => {
             let (base, size) = (args.a0, args.a1);
             if size != 0 && base.checked_add(size).is_none_or(|end| end > crate::mm::layout::USER_END) {
@@ -408,6 +424,10 @@ fn object_arc<T: KernelObject>(object: &crate::obj::ObjectRef) -> Result<Arc<T>,
 fn sys_process_exit(args: &Args) -> Result<i64, Error> {
     let process = current()?;
     process.terminate(args.a0 as i64);
+    // `exit_current` does not return, so this reference would never be
+    // dropped, and the process -- its page tables and kernel objects --
+    // would never be freed.
+    drop(process);
     sched::exit_current(args.a0 as i64);
 }
 
@@ -464,6 +484,34 @@ fn sys_thread_create(args: &Args) -> Result<i64, Error> {
         .map_err(map_object_error)?;
     sched::enqueue(&thread);
     Ok(value.0 as i64)
+}
+
+/// `process_clone_into(child) -> status`
+///
+/// The child must be one the caller created and has not started: no
+/// threads, no memory, no handles. Afterwards it holds a copy of the
+/// caller's memory and duplicates of its handles, at the same addresses and
+/// values, and the caller starts a thread in it (`thread_create`) at
+/// whatever resumes its runtime. Nothing is granted that the caller does not
+/// hold: every handle is the caller's own, and the memory is its own.
+fn sys_process_clone_into(args: &Args) -> Result<i64, Error> {
+    let caller = current()?;
+    let handle = caller
+        .handles()
+        .get_checked(handle_of(args.a0), Rights::MANAGE_PROCESS)
+        .map_err(map_object_error)?;
+    let child = process_arc(handle.object())?;
+    if Arc::ptr_eq(&child, &caller)
+        || child.state() != crate::task::process::ProcessState::Building
+        || child.live_threads() > 0
+        || !child.handles().is_empty()
+    {
+        return Err(Error::BadState);
+    }
+    caller.space().clone_into(child.space()).map_err(|_| Error::NoMemory)?;
+    child.handles().copy_from(caller.handles()).map_err(map_object_error)?;
+    child.inherit_runtime(&caller);
+    Ok(0)
 }
 
 /// `process_kill(process, code) -> status`
@@ -1223,6 +1271,8 @@ fn object_type_code(kind: ObjectType) -> u32 {
         ObjectType::Device => 8,
         ObjectType::Namespace => 9,
         ObjectType::Job => 10,
+        ObjectType::Guest => 11,
+        ObjectType::Vcpu => 12,
     }
 }
 
@@ -1344,4 +1394,64 @@ fn sys_debug_log(args: &Args, _frame: &TrapFrame) -> Result<i64, Error> {
     let text = uaccess::read_str(args.a0, args.a1 as usize)?;
     crate::kprintln!("\x1b[35m[{}]\x1b[0m {}", process.name(), text.trim_end());
     Ok(text.len() as i64)
+}
+
+// ---------------------------------------------------------------------------
+// Hardware virtualization
+// ---------------------------------------------------------------------------
+
+/// Rights on a guest or vCPU handle: use it, hand it on, close it.
+const HV_RIGHTS: Rights = Rights(
+    Rights::READ.0 | Rights::WRITE.0 | Rights::EXECUTE.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0,
+);
+
+/// `guest_create() -> handle`
+fn sys_guest_create() -> Result<i64, Error> {
+    let process = current()?;
+    if !process.granted().contains(CapClass::Virtualize) {
+        return Err(Error::CapabilityDenied);
+    }
+    let guest = crate::hv::Guest::new()?;
+    Ok(process.install_object(guest, HV_RIGHTS).map_err(map_object_error)?.0 as i64)
+}
+
+/// `guest_map(guest, vmo, vmo_offset, gpa, len) -> status`
+///
+/// The memory object must be readable and writable through the caller's
+/// handle: the guest will do both.
+fn sys_guest_map(args: &Args) -> Result<i64, Error> {
+    let process = current()?;
+    let guest = process.handles().get_checked(handle_of(args.a0), Rights::WRITE).map_err(map_object_error)?;
+    let guest = object_arc::<crate::hv::Guest>(guest.object())?;
+    let vmo = process
+        .handles()
+        .get_checked(handle_of(args.a1), Rights(Rights::READ.0 | Rights::WRITE.0))
+        .map_err(map_object_error)?;
+    let vmo = object_arc::<Vmo>(vmo.object())?;
+    guest.map(vmo, args.a2, args.a3, args.a4)?;
+    Ok(0)
+}
+
+/// `vcpu_create(guest) -> handle`
+fn sys_vcpu_create(args: &Args) -> Result<i64, Error> {
+    let process = current()?;
+    let guest = process.handles().get_checked(handle_of(args.a0), Rights::WRITE).map_err(map_object_error)?;
+    let guest = object_arc::<crate::hv::Guest>(guest.object())?;
+    let vcpu = crate::hv::Vcpu::new(guest)?;
+    Ok(process.install_object(vcpu, HV_RIGHTS).map_err(map_object_error)?.0 as i64)
+}
+
+fn vcpu_of(value: u64, rights: Rights) -> Result<Arc<crate::hv::Vcpu>, Error> {
+    let process = current()?;
+    let handle = process.handles().get_checked(handle_of(value), rights).map_err(map_object_error)?;
+    object_arc::<crate::hv::Vcpu>(handle.object())
+}
+
+/// `vcpu_run(vcpu, run_ptr) -> status`
+fn sys_vcpu_run(args: &Args) -> Result<i64, Error> {
+    let vcpu = vcpu_of(args.a0, Rights::EXECUTE)?;
+    let mut run = uaccess::read_struct::<nodeos_abi::types::VcpuRun>(args.a1)?;
+    vcpu.run(&mut run)?;
+    uaccess::write_struct(args.a1, &run)?;
+    Ok(0)
 }

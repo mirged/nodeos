@@ -90,6 +90,22 @@ pub fn set_tid_address(ctid: u64) -> i64 {
     MAIN_TID as i64
 }
 
+/// In a forked child: only the thread that forked, whose FS base is `tp`,
+/// came along. The others' records (and handles to the parent's threads)
+/// go.
+pub fn after_fork(tp: u64) {
+    let mut threads = THREADS.lock();
+    for record in threads.iter_mut() {
+        if record.handle != 0 {
+            // SAFETY: scalar argument: this process's copy of the handle.
+            unsafe { libnode::sys::syscall1(Syscall::CapabilityClose, record.handle as u64) };
+            record.handle = 0;
+        }
+    }
+    threads.retain(|record| record.tp == tp);
+    LIVE.store(1, Ordering::Release);
+}
+
 /// How many threads are running, the caller included.
 pub fn live() -> usize {
     LIVE.load(Ordering::Acquire)

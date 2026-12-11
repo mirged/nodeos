@@ -256,6 +256,30 @@ impl HandleTable {
         self.insert(derived)
     }
 
+    /// Make this (empty) table hold a duplicate of every handle in `other`,
+    /// at the same values: what `fork` gives the child, whose copied memory
+    /// still names its handles by the parent's numbers.
+    pub fn copy_from(&self, other: &HandleTable) -> Result<(), ObjectError> {
+        let copy = {
+            let source = other.slots.lock();
+            TableInner {
+                slots: source
+                    .slots
+                    .iter()
+                    .map(|slot| Slot { handle: slot.handle.clone(), generation: slot.generation })
+                    .collect(),
+                free: source.free.clone(),
+                live: source.live,
+            }
+        };
+        let mut inner = self.slots.lock();
+        if inner.live != 0 {
+            return Err(ObjectError::BadHandle);
+        }
+        *inner = copy;
+        Ok(())
+    }
+
     /// Revoke the grant behind a handle, killing every capability derived from
     /// it anywhere in the system.
     pub fn revoke(&self, value: HandleValue) -> Result<(), ObjectError> {

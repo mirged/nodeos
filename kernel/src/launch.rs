@@ -107,7 +107,11 @@ fn policy(name: &str) -> CapSet {
             .with(CapClass::FileWrite)
             .with(CapClass::FileCreate)
             .with(CapClass::Audio)
-            .with(CapClass::Network),
+            .with(CapClass::Network)
+            // `linux`, the virtual machine monitor, is a shell program.
+            // A guest holds nothing of the host's: only the memory the
+            // monitor gives it and the CPU time it is scheduled.
+            .with(CapClass::Virtualize),
         // Doom is a display broker client too. It does not go through `console`
         // -- it repaints its whole surface 35 times a second and wants raw
         // make/break scancodes, neither of which the console protocol offers

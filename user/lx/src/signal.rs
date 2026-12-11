@@ -28,6 +28,7 @@
 //! liblx) lives in a fixed table of slots found by the thread pointer, with
 //! no lock: the upcall may interrupt a thread anywhere.
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use libnode::sync::SpinLock;
@@ -173,6 +174,20 @@ pub fn inherit(tp: u64) {
 pub fn rekey(old: u64, new: u64) {
     if let Some(slot) = TABLE.iter().find(|s| s.used.load(Ordering::Acquire) && s.tp.load(Ordering::Acquire) == old) {
         slot.tp.store(new, Ordering::Release);
+    }
+}
+
+/// In a forked child: the forking thread (FS base `tp`) is its only one,
+/// and it is no longer inside liblx -- it resumes straight into the
+/// program -- so its depth starts again at zero.
+pub fn after_fork(tp: u64) {
+    for slot in TABLE.iter() {
+        if slot.used.load(Ordering::Acquire) && slot.tp.load(Ordering::Acquire) == tp {
+            slot.depth.store(0, Ordering::Release);
+            slot.pending.store(0, Ordering::Release);
+        } else {
+            slot.used.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -414,9 +429,19 @@ pub(crate) fn report_fault(rip: u64, rsp: u64) {
     }
     let mut shown = 0;
     for i in 0..512u64 {
-        // SAFETY: a read of the faulting thread's stack; a fault here is
-        // caught by REPORTING above.
-        let word = unsafe { ((rsp + i * 8) as *const u64).read_volatile() };
+        let at = rsp + i * 8;
+        // The stack ends somewhere: stop at the first page that is not
+        // there, rather than fault in here and report the wrong signal.
+        if i == 0 || at % 4096 == 0 {
+            // SAFETY: scalar arguments.
+            let raw = unsafe { libnode::sys::syscall2(Syscall::MemoryQuery, 0, at & !4095) };
+            if libnode::sys::status(raw).is_err() {
+                break;
+            }
+        }
+        // SAFETY: a read of the faulting thread's stack, on a page that is
+        // mapped; a fault here anyway is caught by REPORTING above.
+        let word = unsafe { (at as *const u64).read_volatile() };
         if let Some((path, offset)) = crate::mm::describe(word) {
             libnode::println!("lx: fault:   stack+{:#x}: {path} at {offset:#x}", i * 8);
             shown += 1;
@@ -610,6 +635,14 @@ pub unsafe fn sigaltstack(new: *const u64, old: *mut u64) -> i64 {
 }
 
 /// A signal for this thread: pending here, delivered on the way out.
+/// Take the signals pending on this thread without running anything: for a
+/// process that passes them on (`spawn::execve`). `SIGCHLD` is its own.
+pub fn take_pending() -> Vec<i32> {
+    let slot = slot();
+    let pending = slot.pending.swap(0, Ordering::AcqRel);
+    (1..NSIG as i32).filter(|signal| pending & bit(*signal) != 0 && *signal != 17).collect()
+}
+
 pub fn raise_here(signal: i32) {
     slot().pending.fetch_or(bit(signal), Ordering::AcqRel);
 }
