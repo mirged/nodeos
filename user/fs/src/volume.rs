@@ -14,13 +14,14 @@ use libnode::Error;
 use nodefs::NodeFs;
 
 use crate::fat::{self, Fat, Flavour, ATTR_DIRECTORY};
-use crate::virtio::{VirtioBlk, MAX_TRANSFER, SECTOR_SIZE};
+use crate::block::BlockDev;
+use crate::virtio::{MAX_TRANSFER, SECTOR_SIZE};
 
 const BLOCK: usize = nodefs::BLOCK_SIZE;
 const SECTORS_PER_BLOCK: u64 = (BLOCK / SECTOR_SIZE) as u64;
 
 /// The virtio disk, in NodeFS's 4 KiB blocks.
-pub struct Disk(VirtioBlk);
+pub struct Disk(BlockDev);
 
 impl nodefs::BlockDevice for Disk {
     fn blocks(&self) -> u64 {
@@ -106,7 +107,7 @@ fn from_nodefs(error: nodefs::Error) -> Error {
 impl Volume {
     /// Mount whatever is on `disk`: NodeFS if either superblock slot holds
     /// one, otherwise FAT.
-    pub fn mount(mut disk: VirtioBlk) -> Result<Self, Error> {
+    pub fn mount(mut disk: BlockDev) -> Result<Self, Error> {
         let mut first = vec![0u8; 2 * BLOCK];
         disk.read(0, &mut first)?;
         if first.chunks_exact(BLOCK).any(NodeFs::<Disk>::probe) {

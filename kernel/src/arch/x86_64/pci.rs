@@ -102,6 +102,9 @@ pub struct Function {
     pub class: u8,
     /// Sub-class code.
     pub subclass: u8,
+    /// Programming interface: within a class and sub-class, which register
+    /// interface the function speaks (0x30 is xHCI among USB controllers).
+    pub prog_if: u8,
     /// The six base address registers, raw.
     pub bars: [u32; 6],
     /// Legacy interrupt line, as the firmware routed it.
@@ -120,17 +123,37 @@ impl Function {
         Some((bar & !0x3) as u16)
     }
 
-    /// The 32-bit memory base `bars[index]` decodes, if it is a memory BAR.
+    /// Whether `bars[index]` is the low half of a 64-bit memory BAR, whose
+    /// high half is `bars[index + 1]`.
+    fn is_mem64(&self, index: usize) -> bool {
+        let bar = self.bars[index];
+        bar & 1 == 0 && (bar >> 1) & 0b11 == 0b10 && index + 1 < self.bars.len()
+    }
+
+    /// The memory base `bars[index]` decodes, if it is a memory BAR.
+    ///
+    /// A 64-bit BAR spans two registers. On real machines that is the usual
+    /// case rather than the exception: firmware puts the BARs of an xHCI
+    /// controller or a graphics card's aperture above 4 GiB, where reading
+    /// only the low register yields an address in the middle of RAM.
     pub fn mmio_base(&self, index: usize) -> Option<u64> {
         let bar = *self.bars.get(index)?;
-        if bar & 1 != 0 || bar & !0xF == 0 {
+        if bar & 1 != 0 {
             return None;
         }
-        Some((bar & !0xF) as u64)
+        let mut base = (bar & !0xF) as u64;
+        if self.is_mem64(index) {
+            base |= (self.bars[index + 1] as u64) << 32;
+        }
+        if base == 0 {
+            return None;
+        }
+        Some(base)
     }
 
     /// The size of BAR `index`, discovered the only way PCI offers: write all
-    /// ones, read back which bits stuck, put the original back.
+    /// ones, read back which bits stuck, put the original back. Both halves
+    /// of a 64-bit BAR are probed together.
     ///
     /// # Safety
     /// As [`write32`]. The BAR is restored before returning, but a device
@@ -139,20 +162,51 @@ impl Function {
     pub unsafe fn bar_size(&self, index: usize) -> u64 {
         let offset = 0x10 + (index as u8) * 4;
         let original = self.bars[index];
-        // SAFETY: forwarded contract; the original value is restored below.
-        let mask = unsafe {
-            write32(self.address, offset, 0xFFFF_FFFF);
-            let probed = read32(self.address, offset);
-            write32(self.address, offset, original);
-            probed
+        let wide = self.is_mem64(index);
+        // Decoding is switched off while the BAR holds all-ones, so that the
+        // device does not answer at a bogus address in the meantime.
+        // SAFETY: forwarded contract; everything is restored below.
+        let command = unsafe { read16(self.address, COMMAND) };
+        // SAFETY: as above.
+        unsafe {
+            write32(
+                self.address,
+                COMMAND,
+                (command & !(COMMAND_IO_SPACE | COMMAND_MEMORY_SPACE)) as u32,
+            )
         };
-        let mask = if original & 1 != 0 { mask & !0x3 } else { mask & !0xF };
-        if mask == 0 {
+        // SAFETY: forwarded contract; the original value is restored below.
+        let (low, high) = unsafe {
+            write32(self.address, offset, 0xFFFF_FFFF);
+            let low = read32(self.address, offset);
+            write32(self.address, offset, original);
+            let high = if wide {
+                let original_high = self.bars[index + 1];
+                write32(self.address, offset + 4, 0xFFFF_FFFF);
+                let high = read32(self.address, offset + 4);
+                write32(self.address, offset + 4, original_high);
+                high
+            } else {
+                0xFFFF_FFFF
+            };
+            write32(self.address, COMMAND, command as u32);
+            (low, high)
+        };
+        if original & 1 != 0 {
+            let mask = low & !0x3;
+            if mask == 0 {
+                return 0;
+            }
+            return ((!mask).wrapping_add(1) & 0xFFFF) as u64;
+        }
+        let mask = ((high as u64) << 32) | (low & !0xF) as u64;
+        if mask & 0xFFFF_FFF0 == 0 && !wide {
             return 0;
         }
+        let mask = if wide { mask } else { mask | 0xFFFF_FFFF_0000_0000 };
         // The lowest set bit of the read-back mask is the alignment, which for
         // a BAR is also its length.
-        (!mask).wrapping_add(1) as u64 & 0xFFFF_FFFF
+        (!mask).wrapping_add(1)
     }
 }
 
@@ -228,6 +282,7 @@ pub unsafe fn scan() -> Vec<Function> {
                     device: ((ids >> 16) & 0xFFFF) as u16,
                     class: ((classes >> 24) & 0xFF) as u8,
                     subclass: ((classes >> 16) & 0xFF) as u8,
+                    prog_if: ((classes >> 8) & 0xFF) as u8,
                     bars,
                     irq,
                 });

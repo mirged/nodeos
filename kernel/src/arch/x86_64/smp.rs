@@ -125,10 +125,24 @@ fn processors(rsdp: *const u8) -> ([u32; percpu::MAX_CPUS], usize) {
                     break;
                 }
                 // Type 0: processor local APIC; bit 0 of its flags: enabled.
-                if kind == 0 && size >= 8 && count < ids.len() {
-                    let flags = (table.add(at + 4) as *const u32).read_unaligned();
-                    if flags & 1 != 0 {
-                        ids[count] = *table.add(at + 3) as u32;
+                // Type 0 is a processor local APIC (8-bit id), type 9 a
+                // processor local x2APIC (32-bit id). Firmware that hands
+                // over in x2APIC mode may list some or all CPUs only as
+                // type 9. Flag bit 0 is "enabled".
+                let entry = match kind {
+                    0 if size >= 8 => Some((
+                        *table.add(at + 3) as u32,
+                        (table.add(at + 4) as *const u32).read_unaligned(),
+                    )),
+                    9 if size >= 16 => Some((
+                        (table.add(at + 4) as *const u32).read_unaligned(),
+                        (table.add(at + 8) as *const u32).read_unaligned(),
+                    )),
+                    _ => None,
+                };
+                if let Some((id, flags)) = entry {
+                    if flags & 1 != 0 && count < ids.len() && !ids[..count].contains(&id) {
+                        ids[count] = id;
                         count += 1;
                     }
                 }
@@ -249,7 +263,11 @@ static APIC_IDS: [AtomicU32; percpu::MAX_CPUS] = [const { AtomicU32::new(0) }; p
 /// # Safety
 /// Once, on the boot CPU, after the scheduler, the syscall MSRs and the
 /// boot CPU's local APIC are up; with interrupts enabled or not.
-pub unsafe fn start_secondary_cpus(rsdp: Option<*const u8>) -> usize {
+pub unsafe fn start_secondary_cpus(rsdp: Option<*const u8>, enabled: bool) -> usize {
+    if !enabled {
+        crate::info!("smp: disabled on the command line (nodeos.nosmp); one CPU");
+        return 1;
+    }
     let Some(rsdp) = rsdp else {
         crate::info!("smp: no ACPI tables; one CPU");
         return 1;
@@ -335,6 +353,7 @@ extern "C" fn ap_main(index: u64) -> ! {
         trap::load_idt();
         segmentation::init_syscall(crate::syscall::entry::entry_address());
         cpu::enable_xsave_secondary();
+        cpu::init_pat();
         apic::init_secondary(super::interrupt::TICK_HZ);
         crate::sched::init_secondary_cpu();
     }

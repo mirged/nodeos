@@ -42,6 +42,9 @@ impl MapFlags {
     pub const POPULATE: Self = Self(1 << 5);
     /// Uncached, for device memory.
     pub const DEVICE: Self = Self(1 << 6);
+    /// Write-combining, for a framebuffer. PWT alone selects PAT entry 1,
+    /// which `cpu::init_pat` reprograms from write-through to WC.
+    pub const WRITE_COMBINE: Self = Self(1 << 7);
 
     /// Union.
     pub const fn or(self, other: Self) -> Self {
@@ -88,6 +91,8 @@ impl MapFlags {
         }
         if self.contains(Self::DEVICE) {
             flags = flags.or(PageFlags::NO_CACHE).or(PageFlags::WRITE_THROUGH);
+        } else if self.contains(Self::WRITE_COMBINE) {
+            flags = flags.or(PageFlags::WRITE_THROUGH);
         }
         flags
     }

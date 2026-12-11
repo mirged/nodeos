@@ -53,14 +53,28 @@ pub unsafe fn init() {
 
     // Measure over 10 ms of PIT input clock.
     let window = (pit::PIT_FREQUENCY / 100) as u16;
-    // SAFETY: the caller guarantees exclusive use of the PIT with interrupts
-    // disabled, so the measured window is not stretched by a handler.
-    let (start, end) = unsafe {
+    // SAFETY: interrupts are disabled and the PIT is unowned (forwarded).
+    let (start, end, timed_out) = unsafe {
         let start = cpu::rdtsc();
         pit::calibrate_window(window, || {});
-        (start, cpu::rdtsc())
+        (start, cpu::rdtsc(), pit::last_window_timed_out())
     };
-    let hz = (end - start) * 100;
+    let measured = (end - start) * 100;
+    // The PIT is the reference QEMU gives every guest, but real firmware may
+    // clock-gate it (Intel's "8254 clock gating", on by default on recent
+    // laptops), and then its output never rises. A measurement that timed
+    // out, or one no x86-64 CPU could produce, gives way to what the CPU
+    // says about itself.
+    let plausible = (100_000_000..=10_000_000_000).contains(&measured);
+    let hz = if !timed_out && plausible {
+        measured
+    } else if let Some(hz) = tsc_hz_from_cpuid() {
+        crate::warn!("clock: the PIT did not count (gated?); TSC frequency from CPUID");
+        hz
+    } else {
+        crate::warn!("clock: no PIT and no CPUID frequency; assuming a 2 GHz TSC");
+        2_000_000_000
+    };
     TSC_HZ.store(hz, Ordering::Release);
     TSC_AT_BOOT.store(end, Ordering::Release);
 
@@ -79,6 +93,49 @@ pub unsafe fn init() {
         (hz % 1_000_000_000) / 1_000_000,
         if invariant { " (invariant)" } else { " (variable -- falling back to timer ticks)" }
     );
+}
+
+/// The TSC frequency the CPU reports, if it reports one.
+///
+/// Leaf 0x15 gives the TSC as a ratio of the core crystal clock; when the
+/// crystal's frequency is left out (ECX = 0), leaf 0x16's base frequency is
+/// the TSC frequency to within a percent on every Intel part that has both.
+fn tsc_hz_from_cpuid() -> Option<u64> {
+    let max = cpu::cpuid_max_leaf();
+    if max >= 0x15 {
+        let (denominator, numerator, crystal, _) = cpu::cpuid(0x15, 0);
+        if denominator != 0 && numerator != 0 && crystal != 0 {
+            return Some(crystal as u64 * numerator as u64 / denominator as u64);
+        }
+    }
+    if max >= 0x16 {
+        let (base_mhz, _, _, _) = cpu::cpuid(0x16, 0);
+        if base_mhz != 0 {
+            return Some((base_mhz & 0xFFFF) as u64 * 1_000_000);
+        }
+    }
+    None
+}
+
+/// Busy-wait 10 ms, for calibrating another clock against this one.
+///
+/// Measured on the TSC once [`init`] has calibrated it, so the local APIC
+/// timer does not depend on the PIT either.
+///
+/// # Safety
+/// Interrupts disabled; before [`init`] the PIT must be unowned (forwarded to
+/// `pit::calibrate_window`).
+pub unsafe fn calibration_delay_10ms(pit_window: u16) {
+    let hz = TSC_HZ.load(Ordering::Acquire);
+    if hz == 0 {
+        // SAFETY: forwarded contract.
+        unsafe { pit::calibrate_window(pit_window, || {}) };
+        return;
+    }
+    let deadline = cpu::rdtsc() + hz / 100;
+    while cpu::rdtsc() < deadline {
+        core::hint::spin_loop();
+    }
 }
 
 /// Nanoseconds since [`init`].

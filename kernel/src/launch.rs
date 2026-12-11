@@ -50,6 +50,8 @@ pub struct BootDevices {
     pub storage: Option<Arc<Device>>,
     /// The e1000 Ethernet controller, if one was attached. Granted to `"net"`.
     pub network: Option<Arc<Device>>,
+    /// Every xHCI controller, for `usb`.
+    pub usb: Vec<Arc<Device>>,
 }
 
 /// The boot policy: which capability classes each named module may hold.
@@ -91,6 +93,9 @@ fn policy(name: &str) -> CapSet {
         "ramfs" => base.with(CapClass::FileRead).with(CapClass::FileWrite).with(CapClass::FileCreate),
         // The device manager is the only thing that may claim hardware.
         "devmgr" => base.with(CapClass::Device),
+        // The USB host controller driver: its controllers, and the keyboard
+        // and mouse devices it feeds what USB keyboards and mice report.
+        "usb" => base.with(CapClass::Device).with(CapClass::Input).with(CapClass::Clock),
         // The shell is a console client like any other; it holds no device
         // capability of its own, only the channels the launcher hands it --
         // one to the console, one to the filesystem.
@@ -180,7 +185,7 @@ fn launch_rank(name: &str) -> u32 {
         "display" => 0,
         // Both are services with clients below them, and neither is a client
         // of anything, so they can come up in parallel with the console.
-        "audio" | "fs" | "net" => 1,
+        "audio" | "fs" | "net" | "usb" => 1,
         "console" => 2,
         _ => 3,
     }
@@ -252,6 +257,10 @@ pub unsafe fn launch_boot_modules(boot_info: &BootInfo, devices: &BootDevices) -
     images.sort_by_key(|(name, _)| launch_rank(name));
 
     for (name, bytes) in images {
+        if name == "display" {
+            // From here the screen is the display service's.
+            crate::drivers::fbcon::handoff();
+        }
         // Extra capabilities this module's bootstrap message should carry,
         // decided here rather than inside `launch_one`, because most of them
         // depend on another module already being launched -- which only the
@@ -273,6 +282,21 @@ pub unsafe fn launch_boot_modules(boot_info: &BootInfo, devices: &BootDevices) -
                 }
             },
             "console" => connect_to(&launched, "display", name).into_iter().collect(),
+            // The two input devices first, with WRITE so the driver can feed
+            // them (nothing else holds that right), then each controller.
+            "usb" => {
+                let mut handles = alloc::vec![
+                    Handle::root(devices.keyboard.clone(), devices.keyboard.default_rights().or(Rights::WRITE)),
+                    Handle::root(devices.pointer.clone(), devices.pointer.default_rights().or(Rights::WRITE)),
+                ];
+                for controller in &devices.usb {
+                    handles.push(Handle::root(controller.clone(), controller.default_rights()));
+                }
+                if devices.usb.is_empty() {
+                    crate::warn!("usb launched with no xHCI controller to drive");
+                }
+                handles
+            }
             // The audio service is handed the sound card the same way the
             // display broker is handed the screen: one device capability, held by
             // one process, for the lifetime of the boot.

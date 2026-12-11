@@ -142,11 +142,15 @@ pub enum Syscall {
     /// `memory_discard(space, address, len)`: the pages of a private range
     /// are thrown away and read back as zeros (Linux `MADV_DONTNEED`).
     MemoryDiscard = 50,
+    /// `device_write(device, ptr, len)`: queue input bytes on a keyboard or
+    /// mouse device, as a userspace driver (USB HID) that translates its
+    /// reports into the PS/2 streams the display broker reads. Needs `WRITE`.
+    DeviceWrite = 51,
 }
 
 impl Syscall {
     /// Highest implemented syscall number.
-    pub const MAX: u64 = Self::MemoryDiscard as u64;
+    pub const MAX: u64 = Self::DeviceWrite as u64;
 
     /// Decode a raw syscall number.
     pub const fn from_u64(value: u64) -> Option<Self> {
@@ -205,7 +209,8 @@ impl Syscall {
             47 => Self::CpuCount,
             48 => Self::MemoryQuery,
             49 => Self::MemoryStats,
-            _ => Self::MemoryDiscard,
+            50 => Self::MemoryDiscard,
+            _ => Self::DeviceWrite,
         })
     }
 
@@ -244,6 +249,7 @@ impl Syscall {
             Self::DevicePioRead => "device_pio_read",
             Self::DevicePioWrite => "device_pio_write",
             Self::DeviceDmaAlloc => "device_dma_alloc",
+            Self::DeviceWrite => "device_write",
             Self::ThreadSetFsBase => "thread_set_fs_base",
             Self::FutexWait => "futex_wait",
             Self::FutexWake => "futex_wake",

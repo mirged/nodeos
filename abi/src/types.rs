@@ -197,6 +197,11 @@ impl MapFlags {
     pub const POPULATE: Self = Self(1 << 5);
     /// Uncached device memory.
     pub const DEVICE: Self = Self(1 << 6);
+    /// Write-combining, for a framebuffer: writes are buffered and burst to
+    /// the device, reads are uncached. Implies [`Self::DEVICE`]'s purpose
+    /// without its cost, which on a graphics card behind PCIe is the
+    /// difference between a usable desktop and a slideshow.
+    pub const WRITE_COMBINE: Self = Self(1 << 7);
 
     /// Union.
     pub const fn or(self, other: Self) -> Self {
@@ -304,6 +309,12 @@ pub mod device_kind {
     pub const PS2_MOUSE: u32 = 5;
     /// An Intel 82540EM-compatible Ethernet controller.
     pub const E1000: u32 = 6;
+    /// A disk image in RAM, loaded by the boot loader; map it with
+    /// `device_get_vmo`, `mmio_len` bytes long.
+    pub const RAM_DISK: u32 = 7;
+    /// A USB xHCI host controller; its registers are the MMIO window,
+    /// `mmio_len` bytes long.
+    pub const XHCI: u32 = 8;
 }
 
 /// Information returned by `device_info`. Fields not meaningful for a given
@@ -344,6 +355,9 @@ pub struct DeviceInfo {
     pub present: u32,
     /// Padding.
     pub _reserved: u32,
+    /// Length in bytes of the memory `device_get_vmo` maps: the MMIO BAR of a
+    /// PCI device, or the image of a RAM disk. Zero when there is none.
+    pub mmio_len: u64,
 }
 
 /// Result of `device_dma_alloc`: a memory object plus the physical address the

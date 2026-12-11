@@ -67,15 +67,26 @@ pub fn _log(level: Level, module: &str, args: fmt::Arguments<'_>) {
         return;
     }
     let mut console = CONSOLE.lock();
-    let _ = write!(console, "{}[{}]\x1b[0m \x1b[90m{}\x1b[0m: ", level.colour(), level.tag(), module);
-    let _ = console.write_fmt(args);
-    let _ = console.write_str("\n");
+    let mut both = Both(&mut *console);
+    let _ = write!(both, "{}[{}]\x1b[0m \x1b[90m{}\x1b[0m: ", level.colour(), level.tag(), module);
+    let _ = both.write_fmt(args);
+    let _ = both.write_str("\n");
+}
+
+/// The serial port and the framebuffer console, written together.
+struct Both<'a, W: Write>(&'a mut W);
+
+impl<W: Write> Write for Both<'_, W> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        crate::drivers::fbcon::write_str(text);
+        self.0.write_str(text)
+    }
 }
 
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments<'_>) {
     let mut console = CONSOLE.lock();
-    let _ = console.write_fmt(args);
+    let _ = Both(&mut *console).write_fmt(args);
 }
 
 /// Write directly to the console with no level prefix.

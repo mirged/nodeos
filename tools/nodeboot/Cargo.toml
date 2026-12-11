@@ -1,0 +1,22 @@
+# nodeboot: the UEFI program that runs before GRUB on real machines, to put
+# the boot display on the monitor that is actually connected (docs/HARDWARE.md).
+# Its own workspace: it builds for x86_64-unknown-uefi, not the host.
+[workspace]
+
+[package]
+name = "nodeboot"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "nodeboot"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

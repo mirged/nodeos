@@ -1,6 +1,7 @@
 /target
 /build
 /tools/target
+/tools/nodeboot/target
 /nodefs/target
 /doom_reference
 prebuilt/*.iso

@@ -15,8 +15,8 @@
 //!
 //! ```text
 //!   +0x0000  PML4
-//!   +0x1000  PDPT covering  0x0000_0000_0000_0000  (identity, low 512 GiB slot)
-//!   +0x2000  PD   covering  0..1 GiB with 2 MiB pages (shared, see below)
+//!   +0x1000  (unused; the identity slot shares the direct map's PDPT)
+//!   +0x2000  PD   covering  0..1 GiB with 2 MiB pages (the kernel window)
 //!   +0x3000  PDPT covering  0xFFFF_FF80_0000_0000  (kernel high half)
 //!   +0x4000  PDPT covering  0xFFFF_8000_0000_0000  (direct physical map)
 //!   +0x5000  PD   physmap 0..1 GiB
@@ -25,9 +25,11 @@
 //!   +0x8000  PD   physmap 3..4 GiB
 //! ```
 //!
-//! The identity PD at +0x2000 is deliberately reused for the kernel window at
-//! `0xFFFF_FFFF_8000_0000`, which is why `virt == phys + KERNEL_VMA` holds for
-//! the whole image: PML4[511] -> PDPT_high, PDPT_high[510] -> PD(0..1 GiB).
+//! PML4[0] and PML4[256] point at the same PDPT, so the identity map and the
+//! direct map both cover the low 4 GiB. The PD at +0x2000 maps the kernel
+//! window at `0xFFFF_FFFF_8000_0000`, which is why `virt == phys + KERNEL_VMA`
+//! holds for the whole image: PML4[511] -> PDPT_high, PDPT_high[510] ->
+//! PD(0..1 GiB).
 //!
 //! The identity mapping is torn down by [`crate::mm::vm`] once the kernel is
 //! running on its own page tables; it exists only so the trampoline does not
@@ -141,8 +143,13 @@ _boot_entry32:
     rep stosl
 
     /* --- 3. Build the bootstrap tables ----------------------------- */
-    /* PML4[0]   -> PDPT_low   (identity)                              */
-    movl    $__boot_pt_start + 0x1000, %eax
+    /* PML4[0]   -> PDPT_pm    (identity of the low 4 GiB). The same
+       tables as the direct map: on UEFI machines GRUB puts the Multiboot2
+       information and the modules as high as it can below 4 GiB -- above
+       1 GiB on any machine with more than a little RAM -- and `kmain`
+       reads them through this identity map before `mm::init` runs.
+       PDPT_low (+0x1000) is left unused.                              */
+    movl    $__boot_pt_start + 0x4000, %eax
     orl     $0x3, %eax                          /* Present | Write     */
     movl    %eax, (__boot_pt_start + 0)
     /* PML4[256] -> PDPT_pm    (0xFFFF_8000_0000_0000 direct map)      */
@@ -154,11 +161,9 @@ _boot_entry32:
     orl     $0x3, %eax
     movl    %eax, (__boot_pt_start + 511 * 8)
 
-    /* PDPT_low[0]     -> PD_ident */
+    /* PDPT_high[510]  -> PD_ident  (0xFFFF_FFFF_8000_0000 -> phys 0)  */
     movl    $__boot_pt_start + 0x2000, %eax
     orl     $0x3, %eax
-    movl    %eax, (__boot_pt_start + 0x1000 + 0)
-    /* PDPT_high[510]  -> PD_ident  (0xFFFF_FFFF_8000_0000 -> phys 0)  */
     movl    %eax, (__boot_pt_start + 0x3000 + 510 * 8)
 
     /* PD_ident[i] = i * 2 MiB, Present|Write|Huge|Global              */
