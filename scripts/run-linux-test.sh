@@ -168,6 +168,33 @@ else
     echo "run-linux-test: SKIP Go (no Go toolchain on the host)"
 fi
 
+# Debian's bash: fork (a copy of the process, docs/MUSL.md phase 4), pipes
+# between processes, and wait. Each forked child exits on its own, so this
+# waits for the script's last line rather than counting exits.
+type_line "run /system/commands/linux.nxf /system/linux/usr/bin/bash /home/linux/fork.sh"
+wait_for_log "fork-test: done" 120 || { echo "run-linux-test: FAIL -- bash did not finish fork.sh" >&2; plain_log | grep -E "lx:|panic" | tail -20 >&2; exit 1; }
+expect "fork-test: subst=inner"
+expect "fork-test: pipe=a,b,"
+expect "fork-test: subshell status=3"
+expect "fork-test: wait status=0"
+# `ls` into a pipe writes one name per line: it knows the pipe is not a
+# terminal (CONSOLE_STREAMS).
+expect "fork-test: lines=$(ls -1 "${ROOT}/build/linux-tests" | wc -l)"
+expect "fork-test: function=ABAB"
+exits=$(( exits + 1 ))
+
+# Unix sockets and ptys between processes, what tmux needs: a socketpair
+# across fork, a named socket passing a pipe in SCM_RIGHTS, openpty's line
+# discipline and hangup, and bash exec'd on a forkpty.
+type_line "run /system/commands/linux.nxf /home/linux/ipc"
+wait_for_log "ipc-test: done" 60 || { echo "run-linux-test: FAIL -- ipc did not finish" >&2; plain_log | grep -E "lx:|panic" | tail -20 >&2; exit 1; }
+expect "ipc-test: pair=pingpong eof=0"
+expect "ipc-test: socket file=1"
+expect "ipc-test: named=ack passed=through-passed-pipe unlinked=1"
+expect "ipc-test: pty size=1 echo=1 line=1 hangup=1"
+expect "ipc-test: forkpty got=1 status=0"
+exits=$(( exits + 1 ))
+
 if (( $(plain_log | grep -c "lx: exited with 0") < exits )); then
     echo "run-linux-test: FAIL -- a program exited with a non-zero status" >&2
     plain_log | grep "lx: exited\|lx: killed" >&2

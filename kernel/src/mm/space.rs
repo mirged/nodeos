@@ -626,6 +626,42 @@ impl AddressSpace {
         }
     }
 
+    /// Make `child` (an empty space) a copy of this one, for `fork`: each
+    /// anonymous object is duplicated once, however many regions map it, so
+    /// two views of one object stay two views of one object in the child;
+    /// physical and paged objects are shared. Pages are mapped in the child
+    /// as it touches them.
+    pub fn clone_into(&self, child: &AddressSpace) -> Result<(), SpaceError> {
+        let regions = self.regions();
+        let mut copies: Vec<(*const Vmo, Arc<Vmo>)> = Vec::new();
+        let mut cloned = BTreeMap::new();
+        for region in regions {
+            let vmo = if region.vmo.kind() == VmoKind::Anonymous && region.vmo.size() > 0 {
+                let key = Arc::as_ptr(&region.vmo);
+                match copies.iter().find(|(original, _)| *original == key) {
+                    Some((_, copy)) => copy.clone(),
+                    None => {
+                        let copy = region.vmo.duplicate().map_err(|_| SpaceError::OutOfMemory)?;
+                        copies.push((key, copy.clone()));
+                        copy
+                    }
+                }
+            } else {
+                region.vmo.clone()
+            };
+            // A populated mapping was mapped eagerly in this space; the child
+            // maps on demand like any other region.
+            let flags = MapFlags(region.flags.0 & !MapFlags::POPULATE.0);
+            cloned.insert(region.base, Region { vmo, flags, ..region });
+        }
+        let mut target = child.regions.lock();
+        if !target.is_empty() {
+            return Err(SpaceError::Overlap);
+        }
+        *target = cloned;
+        Ok(())
+    }
+
     /// Reserve a range so nothing else can be mapped there (used for guard
     /// regions around stacks).
     pub fn reserve(&self, base: u64, len: u64, window: Window) -> Result<(), SpaceError> {

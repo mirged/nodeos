@@ -91,7 +91,7 @@ fn write(console: &Channel, text: &str) {
 
 /// The names of the capability classes set in `mask`.
 fn describe_caps(mask: u32) -> String {
-    const ALL: [(CapClass, &str); 16] = [
+    const ALL: [(CapClass, &str); 17] = [
         (CapClass::FileRead, "FILE_READ"),
         (CapClass::FileWrite, "FILE_WRITE"),
         (CapClass::FileCreate, "FILE_CREATE"),
@@ -108,6 +108,7 @@ fn describe_caps(mask: u32) -> String {
         (CapClass::Load, "LOAD"),
         (CapClass::Input, "INPUT"),
         (CapClass::Display, "DISPLAY"),
+        (CapClass::Virtualize, "VIRTUALIZE"),
     ];
     let mut line = String::new();
     for (class, name) in ALL {

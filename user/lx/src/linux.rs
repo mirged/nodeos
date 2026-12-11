@@ -157,6 +157,36 @@ pub fn synthetic_file(path: &str) -> Option<alloc::string::String> {
         }
         "/proc/self/status" => alloc::format!("Name:\t{}\nState:\tR (running)\nPid:\t2\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t{}\n",
             exe().rsplit('/').next().unwrap_or("linux"), crate::thread::live()),
+        // The clock since boot; the idle time is what was not spent
+        // running anything liblx can see, which is all of it.
+        "/proc/uptime" => {
+            let centis = libnode::clock_ns() / 10_000_000;
+            alloc::format!("{}.{:02} {}.{:02}\n", centis / 100, centis % 100, centis * cpus as u64 / 100, centis % 100)
+        }
+        // No run queue is visible from here: no load to report.
+        "/proc/loadavg" => alloc::format!("0.00 0.00 0.00 1/{} {}\n", crate::thread::live(), crate::pid()),
+        // Per-CPU time in USER_HZ (100 a second). NodeOS does not tell a
+        // process how busy each CPU has been, so the time since boot is
+        // all idle: meters show the machine at rest rather than invent load.
+        "/proc/stat" => {
+            let ticks = libnode::clock_ns() / 10_000_000;
+            let boot = (crate::realtime_ns() - libnode::clock_ns()) / 1_000_000_000;
+            let mut out = alloc::format!("cpu  0 0 0 {} 0 0 0 0 0 0\n", ticks * cpus as u64);
+            for cpu in 0..cpus {
+                out.push_str(&alloc::format!("cpu{cpu} 0 0 0 {ticks} 0 0 0 0 0 0\n"));
+            }
+            out.push_str(&alloc::format!("intr 0\nctxt 0\nbtime {boot}\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n"));
+            out
+        }
+        // The interfaces, without counters: the network service keeps none
+        // a process can read.
+        "/proc/net/dev" => String::from(
+            "Inter-|   Receive                                                |  Transmit\n \
+             face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    \
+             lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n  \
+             eth0:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n",
+        ),
+        "/proc/version" => String::from("Linux version 6.1.0-nodeos (nodeos) #1 SMP\n"),
         // uid 0 is the only user; its home is /home, where NodeOS keeps
         // the user's files.
         "/etc/passwd" => String::from("root:x:0:0:NodeOS user:/home:/bin/sh\n"),
@@ -245,8 +275,11 @@ pub fn syscall(frame: &mut UpcallFrame) {
         let slot = crate::signal::enter();
         let result = match n {
             nr::CLONE => clone(frame),
+            // A copy serves for both: vfork's sharing is a promise the
+            // child keeps by exec'ing, which a copy keeps too.
+            nr::FORK | nr::VFORK => crate::fork::fork(frame, 0, 0),
             // glibc tries clone3 first and falls back on ENOSYS.
-            nr::CLONE3 | nr::FORK | nr::VFORK => -ENOSYS,
+            nr::CLONE3 => -ENOSYS,
             // SAFETY: the arguments are the program's, with the meaning the
             // Linux ABI gives them, exactly as musl would have passed them.
             _ => unsafe {
@@ -314,10 +347,23 @@ extern "C" {
 /// `clone(flags, stack, parent_tid, child_tid, tls)`, raw.
 fn clone(frame: &UpcallFrame) -> i64 {
     let (flags, stack, ptid, ctid, tls) = (frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8);
-    if flags & CLONE_THREAD == 0 || stack == 0 {
-        // A process copy (fork) needs K4/K6; vfork is not done for foreign
-        // binaries yet.
-        return -ENOSYS;
+    if flags & CLONE_THREAD == 0 {
+        // A process: glibc's fork (no stack), or its posix_spawn's
+        // clone(CLONE_VM|CLONE_VFORK) on a stack of its own. Both become a
+        // copy (fork.rs); the vfork child resumes on its stack.
+        const CLONE_VM: u64 = 0x100;
+        const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+        let child_stack = if flags & CLONE_VM != 0 { stack } else { 0 };
+        let settid = if flags & CLONE_CHILD_SETTID != 0 { ctid } else { 0 };
+        let pid = crate::fork::fork(frame, child_stack, settid);
+        if pid > 0 && flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
+            // SAFETY: the clone contract: `ptid` is the parent's tid word.
+            unsafe { (ptid as *mut i32).write_volatile(pid as i32) };
+        }
+        return pid;
+    }
+    if stack == 0 {
+        return -EINVAL;
     }
     let fs = if flags & CLONE_SETTLS != 0 { tls } else { fs_base() };
     let mut child = *frame;

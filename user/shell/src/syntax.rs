@@ -39,6 +39,8 @@ pub struct Redirect {
 pub struct Command {
     pub words: Vec<Word>,
     pub redirects: Vec<Redirect>,
+    /// Ended with `&`: started without waiting for it.
+    pub background: bool,
 }
 
 /// When a command runs, given the status of the one before it.
@@ -233,10 +235,16 @@ pub fn parse(input: &str) -> Result<Vec<(Connector, Command)>, &'static str> {
             ';' | '\n' => p.end_command(Connector::Always)?,
             ch if ch.is_whitespace() => p.end_word(),
             '&' => {
-                if chars.next_if_eq(&'&').is_none() {
-                    return Err("background jobs (&) are not supported; use && to chain commands");
+                if chars.next_if_eq(&'&').is_some() {
+                    p.end_command(Connector::IfSuccess)?;
+                } else {
+                    p.end_word();
+                    if p.command.words.is_empty() || p.connector == Connector::Pipe {
+                        return Err("& needs a command, and runs one program, not a pipeline");
+                    }
+                    p.command.background = true;
+                    p.end_command(Connector::Always)?;
                 }
-                p.end_command(Connector::IfSuccess)?;
             }
             '|' => {
                 let next = if chars.next_if_eq(&'|').is_some() { Connector::IfFailure } else { Connector::Pipe };
@@ -300,12 +308,21 @@ mod tests {
     }
 
     #[test]
+    fn background_commands() {
+        let commands = parse("mlcde & echo x; edit a.txt &").unwrap();
+        let flags: Vec<bool> = commands.iter().map(|(_, c)| c.background).collect();
+        assert_eq!(flags, [true, false, true]);
+        assert!(commands.iter().all(|(connector, _)| *connector == Connector::Always));
+    }
+
+    #[test]
     fn failures_are_not_partial_commands() {
         for text in [
             "echo ok; echo '",
             "echo \\",
             "echo x | | cat",
-            "echo x &",
+            "& echo x",
+            "echo x | cat &",
             "echo x >",
             "> file",
             "&& echo y",

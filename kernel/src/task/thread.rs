@@ -508,22 +508,27 @@ extern "C" fn thread_trampoline() -> ! {
             // locks at this point.
             unsafe { crate::arch::x86_64::cpu::interrupts_enable() };
             func(arg);
+            // Nothing after this point returns to this frame, so no
+            // reference to the thread may be left in it: the thread (and its
+            // kernel stack) would never be freed.
+            drop(thread);
             crate::sched::exit_current(0);
         }
         Some(ThreadEntry::User { entry, stack, arg0, arg1 }) => {
-            enter_user(&thread, entry, stack, arg0, arg1);
+            enter_user(thread, entry, stack, arg0, arg1);
         }
         Some(ThreadEntry::Adopted) | None => {
             // An adopted context resumed through the scheduler: just continue.
             // SAFETY: same reasoning as the kernel-thread case.
             unsafe { crate::arch::x86_64::cpu::interrupts_enable() };
+            drop(thread);
             crate::sched::exit_current(0);
         }
     }
 }
 
 /// Build a ring-3 trap frame on this thread's kernel stack and `iretq` into it.
-fn enter_user(thread: &Arc<Thread>, entry: u64, stack: u64, arg0: u64, arg1: u64) -> ! {
+fn enter_user(thread: Arc<Thread>, entry: u64, stack: u64, arg0: u64, arg1: u64) -> ! {
     use crate::arch::x86_64::segmentation::{USER_CS, USER_SS};
 
     let stack_top = thread.kernel_stack_top();
@@ -552,6 +557,10 @@ fn enter_user(thread: &Arc<Thread>, entry: u64, stack: u64, arg0: u64, arg1: u64
     // SAFETY: the syscall entry stub reads this to find a kernel stack.
     unsafe { percpu::current().kernel_rsp.get().write(stack_top) };
 
+    // The `iretq` below never comes back to this frame: a reference left
+    // here would keep the thread alive forever. The scheduler's `current`
+    // holds it while it runs.
+    drop(thread);
     // SAFETY: the frame describes a ring-3 context on this thread's stack and
     // `TSS.RSP0` now points at that stack.
     unsafe { super::context::enter_user_mode(frame_ptr) }

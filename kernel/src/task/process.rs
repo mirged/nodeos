@@ -4,10 +4,13 @@
 //! table, a resource namespace, and a set of threads. It is not a unit of
 //! execution and not a scheduling entity -- threads are.
 //!
-//! There is no `fork`. A process is created empty, filled by whoever holds the
-//! authority to fill it, and then started. That splits three things `fork`
-//! fuses together -- creating an address space, populating it, and granting it
-//! authority -- so each can be checked separately and delegated separately.
+//! A process is created empty, filled by whoever holds the authority to fill
+//! it, and then started. That splits three things `fork` fuses together --
+//! creating an address space, populating it, and granting it authority -- so
+//! each can be checked separately and delegated separately. `fork` itself is
+//! built from those pieces in userspace (liblx's `fork.rs`): the one kernel
+//! step, `process_clone_into`, fills a child the caller created with a copy
+//! of the caller's own memory and handles, granting nothing it lacks.
 
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -132,6 +135,14 @@ impl Process {
         self.native_start.store(start, Ordering::Release);
         self.native_end.store(end, Ordering::Release);
         true
+    }
+
+    /// Take `parent`'s upcall entry and native range: a forked child runs
+    /// the same runtime at the same addresses.
+    pub fn inherit_runtime(&self, parent: &Process) {
+        self.upcall_entry.store(parent.upcall_entry.load(Ordering::Acquire), Ordering::Release);
+        self.native_start.store(parent.native_start.load(Ordering::Acquire), Ordering::Release);
+        self.native_end.store(parent.native_end.load(Ordering::Acquire), Ordering::Release);
     }
 
     /// Whether a `syscall` instruction at `rip` is a NodeOS syscall.

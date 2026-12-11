@@ -262,6 +262,8 @@ pub enum CapClass {
     Input = 15,
     /// Present to a display.
     Display = 16,
+    /// Run guests under hardware virtualization.
+    Virtualize = 17,
 }
 
 /// Information returned by `capability_query`.
@@ -419,4 +421,196 @@ pub struct UpcallFrame {
     pub rsp: u64,
     /// Keeps the frame a multiple of 16 bytes.
     pub _reserved: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Hardware virtualization
+// ---------------------------------------------------------------------------
+
+/// A guest's general-purpose registers, instruction pointer and flags: what
+/// travels in a [`VcpuRun`] on every entry and exit.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(missing_docs)]
+pub struct GuestRegs {
+    pub rax: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rbx: u64,
+    pub rsp: u64,
+    pub rbp: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub rflags: u64,
+}
+
+impl GuestRegs {
+    /// A register by its x86 encoding (0 = rax, 1 = rcx, ... 15 = r15).
+    pub fn gpr(&self, index: usize) -> u64 {
+        match index & 15 {
+            0 => self.rax,
+            1 => self.rcx,
+            2 => self.rdx,
+            3 => self.rbx,
+            4 => self.rsp,
+            5 => self.rbp,
+            6 => self.rsi,
+            7 => self.rdi,
+            8 => self.r8,
+            9 => self.r9,
+            10 => self.r10,
+            11 => self.r11,
+            12 => self.r12,
+            13 => self.r13,
+            14 => self.r14,
+            _ => self.r15,
+        }
+    }
+
+    /// Set a register by its x86 encoding.
+    pub fn set_gpr(&mut self, index: usize, value: u64) {
+        let slot = match index & 15 {
+            0 => &mut self.rax,
+            1 => &mut self.rcx,
+            2 => &mut self.rdx,
+            3 => &mut self.rbx,
+            4 => &mut self.rsp,
+            5 => &mut self.rbp,
+            6 => &mut self.rsi,
+            7 => &mut self.rdi,
+            8 => &mut self.r8,
+            9 => &mut self.r9,
+            10 => &mut self.r10,
+            11 => &mut self.r11,
+            12 => &mut self.r12,
+            13 => &mut self.r13,
+            14 => &mut self.r14,
+            _ => &mut self.r15,
+        };
+        *slot = value;
+    }
+}
+
+/// One segment register of a guest, in the VMX access-rights format
+/// (type 3:0, S 4, DPL 6:5, P 7, AVL 12, L 13, D/B 14, G 15, unusable 16).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(missing_docs)]
+pub struct GuestSegment {
+    pub base: u64,
+    pub limit: u32,
+    pub access: u32,
+    pub selector: u16,
+    pub _pad: [u16; 3],
+}
+
+/// A guest's segment, descriptor-table and control state: everything but
+/// the registers in [`GuestRegs`]. Control registers are the values the
+/// guest sees; the hypervisor forces the bits the hardware insists on.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(missing_docs)]
+pub struct VcpuState {
+    pub cs: GuestSegment,
+    pub ds: GuestSegment,
+    pub es: GuestSegment,
+    pub fs: GuestSegment,
+    pub gs: GuestSegment,
+    pub ss: GuestSegment,
+    pub tr: GuestSegment,
+    pub ldtr: GuestSegment,
+    pub gdt_base: u64,
+    pub idt_base: u64,
+    pub gdt_limit: u32,
+    pub idt_limit: u32,
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub efer: u64,
+}
+
+/// Why `vcpu_run` returned.
+pub mod vcpu_exit {
+    /// The host needs the thread back (a reschedule, a signal); run again.
+    pub const INTERRUPTED: u32 = 1;
+    /// The deadline passed.
+    pub const DEADLINE: u32 = 2;
+    /// `in`/`out`: `port`, `size`, `write`, and `data` for a write. For a
+    /// read, put the value in `rax` (its low `size` bytes).
+    pub const IO: u32 = 3;
+    /// A guest physical address no memory object backs: `gpa`, and
+    /// `qualification` bit 1 set for a write.
+    pub const MMIO: u32 = 4;
+    /// `cpuid`, leaf in `rax` and subleaf in `rcx`; answer in rax..rdx.
+    pub const CPUID: u32 = 5;
+    /// `rdmsr` of `msr`; answer in `edx:eax`.
+    pub const RDMSR: u32 = 6;
+    /// `wrmsr` of `data` to `msr`.
+    pub const WRMSR: u32 = 7;
+    /// `hlt`: the guest waits for an interrupt.
+    pub const HLT: u32 = 8;
+    /// A triple fault: the guest is dead or resetting.
+    pub const SHUTDOWN: u32 = 9;
+    /// VM entry failed: `hw_reason` and `qualification` say why.
+    pub const FAILED: u32 = 10;
+    /// An exit the hypervisor does not interpret: `hw_reason`.
+    pub const UNHANDLED: u32 = 11;
+    /// `vmcall`: a hypercall, number in `rax`.
+    pub const VMCALL: u32 = 12;
+}
+
+/// `inject` bit: the event is valid.
+pub const VCPU_INJECT_VALID: u32 = 1 << 31;
+/// `inject` bits 8..10: 0 an external interrupt, 3 a hardware exception.
+pub const VCPU_INJECT_EXCEPTION: u32 = 3 << 8;
+/// `inject` bit: the exception carries `inject_error`.
+pub const VCPU_INJECT_ERROR_CODE: u32 = 1 << 11;
+
+/// The in/out block of `vcpu_run`. Registers go in on every entry and come
+/// back on every exit; to complete an exit the caller edits them (sets
+/// `rax`, advances `rip` by `instruction_len`) and runs again.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(missing_docs)]
+pub struct VcpuRun {
+    /// In: monotonic nanoseconds at which to return `DEADLINE`; 0 for none.
+    pub deadline_ns: u64,
+    /// In: an event to deliver as soon as the guest can take it
+    /// (`VCPU_INJECT_*` | vector). Out: still set if it was not delivered.
+    pub inject: u32,
+    /// In: the error code for an exception that has one.
+    pub inject_error: u32,
+    /// In and out.
+    pub regs: GuestRegs,
+    /// Out: a `vcpu_exit` constant.
+    pub exit: u32,
+    /// Out: the exit's instruction length, where it has one.
+    pub instruction_len: u32,
+    /// Out: the hardware exit reason.
+    pub hw_reason: u32,
+    /// Out: the MSR, for `RDMSR`/`WRMSR`.
+    pub msr: u32,
+    /// Out: the port, for `IO`.
+    pub port: u16,
+    /// Out: the access size in bytes, for `IO`.
+    pub size: u8,
+    /// Out: 1 for a write (`out`), 0 for a read.
+    pub write: u8,
+    pub _pad: u32,
+    /// Out: the value written, for `IO` and `WRMSR`.
+    pub data: u64,
+    /// Out: the guest physical address, for `MMIO`.
+    pub gpa: u64,
+    /// Out: the hardware exit qualification.
+    pub qualification: u64,
 }

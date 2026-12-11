@@ -164,6 +164,22 @@ int main(int argc, char **argv)
 		setenv("XDG_RUNTIME_DIR", "/run/nodeos", 0);
 	if (!getenv("WAYLAND_DISPLAY"))
 		setenv("WAYLAND_DISPLAY", "wayland-0", 0);
+	/* A Linux program looks for programs where Linux keeps them: the
+	 * NodeOS PATH (/system/commands) has none of the Linux root's. A PATH
+	 * that already names /usr/bin was set by someone who meant it. */
+	const char *old_path = getenv("PATH");
+	if (!old_path || !strstr(old_path, "/usr/bin")) {
+		static char linux_path[1024];
+		snprintf(linux_path, sizeof linux_path, "/usr/local/bin:/usr/bin:/bin%s%s",
+			old_path && *old_path ? ":" : "", old_path ? old_path : "");
+		setenv("PATH", linux_path, 1);
+	}
+	/* SHELL is the shell a program starts for the user (tmux's panes, an
+	 * editor's shell escape): NodeOS's own shell is not a Linux program,
+	 * so a Linux one stands in for it. */
+	const char *shell = getenv("SHELL");
+	if (!shell || strstr(shell, ".nxf") || strncmp(shell, "/system/", 8) == 0)
+		setenv("SHELL", access(LINUX_ROOT "/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh", 1);
 	int nargs = argc - 1, nenv = 0;
 	while (environ[nenv])
 		nenv++;

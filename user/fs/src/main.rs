@@ -78,11 +78,21 @@ struct Open {
     node: Node,
 }
 
+/// A Unix-domain socket's name (`FS_BIND`), and where its connections go.
+struct Socket {
+    path: String,
+    listener: Channel,
+}
+
 struct Service {
     volume: Volume,
     clients: Vec<Channel>,
     open: Vec<Open>,
     next_id: u64,
+    /// Sockets bound to a path. They are kept here, not on the disk: a
+    /// socket is a meeting point for running programs, and means nothing
+    /// once they and this service are gone.
+    sockets: Vec<Socket>,
 }
 
 fn run(mut env: Env) -> i32 {
@@ -126,7 +136,7 @@ fn run(mut env: Env) -> i32 {
     };
     println!("fs: {} mounted, {} byte blocks", volume.name(), volume.block_size());
 
-    let mut service = Service { volume, clients: Vec::new(), open: Vec::new(), next_id: 1 };
+    let mut service = Service { volume, clients: Vec::new(), open: Vec::new(), next_id: 1, sockets: Vec::new() };
     serve(&mut service, &bootstrap);
     0
 }
@@ -162,8 +172,9 @@ fn serve(service: &mut Service, bootstrap: &Channel) {
         let client = index - 1;
         if observed.contains(Signals::READABLE) {
             // Sized for a whole write request rather than the 4 KiB default:
-            // an `FS_WRITE` carries its bytes inline.
-            if let Ok(message) = service.clients[client].receive_with(64 * 1024, 0, true) {
+            // an `FS_WRITE` carries its bytes inline. One handle: the
+            // endpoint an `FS_BIND` or `FS_CONNECT` brings.
+            if let Ok(message) = service.clients[client].receive_with(64 * 1024, 1, true) {
                 handle_request(service, client, message);
             }
         } else if observed.contains(Signals::PEER_CLOSED) {
@@ -231,6 +242,8 @@ fn handle_request(service: &mut Service, client: usize, message: Message) {
         proto::FS_UNLINK => unlink(service, client, message),
         proto::FS_STATFS => statfs(service, client, message),
         proto::FS_RENAME => rename(service, client, message),
+        proto::FS_BIND => bind(service, client, message),
+        proto::FS_CONNECT => connect(service, client, message),
         proto::FS_SYNC => {
             match service.volume.sync() {
                 Ok(()) => succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_SYNC))),
@@ -388,6 +401,17 @@ fn stat(service: &mut Service, client: usize, message: Message) {
         fail(service, client, &message, Error::InvalidArgument);
         return;
     };
+    if let Some(index) = service.sockets.iter().position(|socket| socket.path == path) {
+        let stat = proto::Encoded::new(proto::FsStat {
+            node: u64::MAX - index as u64,
+            size: 0,
+            entries: 0,
+            kind: fs_kind::SOCKET,
+            created_ns: 0,
+            modified_ns: 0,
+        });
+        return succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_STAT)).with_payload(stat.bytes()));
+    }
     let info = match service.volume.lookup(&path, true) {
         Ok(info) => info,
         Err(error) => return fail(service, client, &message, error),
@@ -454,6 +478,10 @@ fn unlink(service: &mut Service, client: usize, message: Message) {
         fail(service, client, &message, Error::InvalidArgument);
         return;
     };
+    if let Some(index) = service.sockets.iter().position(|socket| socket.path == path) {
+        service.sockets.remove(index);
+        return succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_UNLINK)));
+    }
     match service.volume.unlink(&path) {
         Ok(()) => succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_UNLINK))),
         Err(error) => fail(service, client, &message, error),
@@ -486,6 +514,53 @@ fn rename(service: &mut Service, client: usize, message: Message) {
         Ok(()) => succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_RENAME))),
         Err(error) => fail(service, client, &message, error),
     }
+}
+
+/// `FS_BIND`: name a listener. A path that is already a file, a directory
+/// or a socket somebody still listens on is taken.
+fn bind(service: &mut Service, client: usize, mut message: Message) {
+    let Some(path) = path_of(&message) else {
+        return fail(service, client, &message, Error::InvalidArgument);
+    };
+    if message.handles.is_empty() {
+        return fail(service, client, &message, Error::InvalidArgument);
+    }
+    // A socket whose listener has gone is a name nobody answers to: Linux
+    // keeps it until it is unlinked, but a program binding it again would
+    // only unlink it first, so it goes now.
+    service.sockets.retain(|socket| !peer_gone(&socket.listener));
+    if service.sockets.iter().any(|socket| socket.path == path) || service.volume.lookup(&path, true).is_ok() {
+        return fail(service, client, &message, Error::AlreadyExists);
+    }
+    let listener = Channel::from_handle(message.handles.remove(0));
+    service.sockets.push(Socket { path, listener });
+    succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_BIND)));
+}
+
+/// `FS_CONNECT`: hand the connecting side's endpoint to the listener.
+fn connect(service: &mut Service, client: usize, mut message: Message) {
+    let Some(path) = path_of(&message) else {
+        return fail(service, client, &message, Error::InvalidArgument);
+    };
+    if message.handles.is_empty() {
+        return fail(service, client, &message, Error::InvalidArgument);
+    }
+    let Some(socket) = service.sockets.iter().find(|socket| socket.path == path) else {
+        return fail(service, client, &message, Error::NotFound);
+    };
+    let mut connection = Message::new(proto::FS_SOCKET_CONNECTION).with_handle(message.handles.remove(0));
+    // Never wait on a listener: a full backlog refuses the connection.
+    connection.flags = MessageFlags::NON_BLOCKING;
+    match socket.listener.send(connection) {
+        Ok(()) => succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_CONNECT))),
+        Err(Error::ShouldWait) | Err(Error::ShouldRetry) => fail(service, client, &message, Error::ShouldRetry),
+        Err(_) => fail(service, client, &message, Error::PeerClosed),
+    }
+}
+
+/// Whether nobody holds the other end of `channel` any more.
+fn peer_gone(channel: &Channel) -> bool {
+    channel.handle().wait(Signals::PEER_CLOSED, 1).is_ok_and(|seen| seen.contains(Signals::PEER_CLOSED))
 }
 
 // ---------------------------------------------------------------------------

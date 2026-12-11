@@ -47,6 +47,7 @@ pub fn run() {
     scheduler_classes_are_ordered();
     input_streams_are_independent();
     input_queue_overflow_drops_oldest();
+    hypervisor_runs_a_guest();
 
     let passed = PASSED.load(Ordering::Relaxed);
     let failed = FAILED.load(Ordering::Relaxed);
@@ -557,3 +558,18 @@ fn input_queue_overflow_drops_oldest() {
     check!(keyboard.drain(&mut out[..]) == 0, "the queue held more than its capacity");
 }
 
+
+/// A guest enters, exits on `out`, `cpuid` and `hlt`, and sees the registers
+/// the monitor gave it. Skipped where the CPU has no VMX with EPT (QEMU
+/// without nested virtualization, TCG).
+fn hypervisor_runs_a_guest() {
+    match crate::hv::selftest() {
+        None => info!("hv: no VMX with EPT here; hypervisor self-test skipped"),
+        Some(result) => {
+            check!(result.is_ok(), "hypervisor guest: {:?}", result);
+            if result.is_ok() {
+                info!("hv: guest ran: out, cpuid, hlt");
+            }
+        }
+    }
+}

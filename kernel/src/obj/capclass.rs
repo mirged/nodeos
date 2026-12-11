@@ -47,6 +47,9 @@ pub enum CapClass {
     Input = 15,
     /// Present to the display.
     Display = 16,
+    /// Run guests under hardware virtualization: create guest address
+    /// spaces and virtual CPUs.
+    Virtualize = 17,
 }
 
 impl CapClass {
@@ -69,6 +72,7 @@ impl CapClass {
             14 => Self::Load,
             15 => Self::Input,
             16 => Self::Display,
+            17 => Self::Virtualize,
             _ => return None,
         })
     }
@@ -92,12 +96,13 @@ impl CapClass {
             Self::Load => "LOAD",
             Self::Input => "INPUT",
             Self::Display => "DISPLAY",
+            Self::Virtualize => "VIRTUALIZE",
         }
     }
 
     /// Parse a manifest name.
     pub fn from_name(name: &str) -> Option<Self> {
-        (1..=16).filter_map(Self::from_u32).find(|c| c.name() == name)
+        (1..=17).filter_map(Self::from_u32).find(|c| c.name() == name)
     }
 }
 
@@ -141,7 +146,7 @@ impl CapSet {
 
     /// Iterate the classes present.
     pub fn iter(self) -> impl Iterator<Item = CapClass> {
-        (1u32..=16).filter_map(CapClass::from_u32).filter(move |c| self.contains(*c))
+        (1u32..=17).filter_map(CapClass::from_u32).filter(move |c| self.contains(*c))
     }
 }
 

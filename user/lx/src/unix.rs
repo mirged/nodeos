@@ -1,13 +1,11 @@
-//! Unix-domain stream sockets and `memfd`s, inside one process.
+//! Unix-domain stream sockets and `memfd`s.
 //!
-//! NodeOS has no filesystem of sockets, and liblx needs `AF_UNIX` for one
-//! thing above all: a Wayland client talking to its compositor, which is
-//! liblx itself (`wl.rs`). So a Unix socket here is a pair of byte queues,
-//! each with a queue of passed descriptors beside it (`SCM_RIGHTS`); a
-//! descriptor passed is the same object, as it would be between two
-//! processes on Linux. `connect` to the Wayland path joins the compositor;
-//! `socketpair` makes two ends a program holds itself; anything else is
-//! refused (there is no one else to talk to).
+//! A Unix socket is one of two things. Connected to the Wayland path, it
+//! talks to liblx's own compositor (`wl.rs`), inside this process: a pair
+//! of byte queues, each with a queue of passed descriptors beside it
+//! (`SCM_RIGHTS`). Anything else -- a `socketpair`, a `bind`, a `connect`
+//! to another path -- is a kernel channel, which reaches other processes
+//! (`stream.rs`).
 //!
 //! A `memfd` is a memory object: `mmap` maps it shared, so two mappings --
 //! a Wayland client's and the compositor's -- see the same pages.
@@ -43,9 +41,14 @@ pub struct Channel {
 }
 
 pub struct UnixEnd {
+    /// Connected to the compositor.
     pub channel: Option<Arc<SpinLock<Channel>>>,
     pub side: usize,
     pub nonblock: bool,
+    /// Connected to another socket, through the kernel.
+    pub stream: Option<crate::stream::Stream>,
+    /// Bound to a path: connections arrive here.
+    pub listener: Option<crate::stream::Listener>,
 }
 
 impl Drop for UnixEnd {
@@ -65,29 +68,34 @@ impl Drop for UnixEnd {
 
 /// A fresh, unconnected socket.
 pub fn socket(nonblock: bool) -> UnixEnd {
-    UnixEnd { channel: None, side: 0, nonblock }
+    UnixEnd { channel: None, side: 0, nonblock, stream: None, listener: None }
+}
+
+/// A connected end made from a stream.
+pub fn from_stream(stream: crate::stream::Stream) -> UnixEnd {
+    UnixEnd { channel: None, side: 0, nonblock: false, stream: Some(stream), listener: None }
 }
 
 /// Two connected ends.
-pub fn pair() -> (UnixEnd, UnixEnd) {
-    let channel = Arc::new(SpinLock::new(Channel {
-        queues: [Queue::default(), Queue::default()],
-        open: [true, true],
-        compositor: false,
-    }));
-    (
-        UnixEnd { channel: Some(channel.clone()), side: 0, nonblock: false },
-        UnixEnd { channel: Some(channel), side: 1, nonblock: false },
-    )
+pub fn pair() -> Result<(UnixEnd, UnixEnd), i64> {
+    let (a, b) = crate::stream::Stream::pair()?;
+    Ok((from_stream(a), from_stream(b)))
 }
 
-/// `connect(path)`: the compositor's path, or no one.
-pub fn connect(end: &mut UnixEnd, path: &[u8]) -> i64 {
-    if end.channel.is_some() {
+/// `connect(path)`: the compositor's path, or a socket bound to `path`
+/// (`resolved` is the filesystem's name for it).
+pub fn connect(end: &mut UnixEnd, path: &[u8], resolved: &str) -> i64 {
+    if end.channel.is_some() || end.stream.is_some() {
         return -EISCONN;
     }
     if path != WAYLAND_PATH {
-        return -ENOENT;
+        return match crate::stream::connect(resolved) {
+            Ok(stream) => {
+                end.stream = Some(stream);
+                0
+            }
+            Err(errno) => -errno,
+        };
     }
     let channel = Arc::new(SpinLock::new(Channel {
         queues: [Queue::default(), Queue::default()],
@@ -132,7 +140,10 @@ fn pump(end: &UnixEnd) {
 
 /// Receive up to `out.len()` bytes and every descriptor queued so far.
 /// `Ok(None)` means nothing is there yet.
-pub fn receive(end: &UnixEnd, out: &mut [u8]) -> Result<Option<(usize, Vec<Entry>)>, i64> {
+pub fn receive(end: &mut UnixEnd, out: &mut [u8]) -> Result<Option<(usize, Vec<Entry>)>, i64> {
+    if let Some(stream) = &mut end.stream {
+        return Ok(stream.receive(out));
+    }
     pump(end);
     let Some(channel) = &end.channel else { return Err(ENOTCONN) };
     let mut channel = channel.lock();
@@ -149,7 +160,13 @@ pub fn receive(end: &UnixEnd, out: &mut [u8]) -> Result<Option<(usize, Vec<Entry
 }
 
 /// Whether a read would not block.
-pub fn readable(end: &UnixEnd) -> bool {
+pub fn readable(end: &mut UnixEnd) -> bool {
+    if let Some(stream) = &mut end.stream {
+        return stream.readable();
+    }
+    if let Some(listener) = &end.listener {
+        return listener.readable();
+    }
     pump(end);
     match &end.channel {
         None => false,

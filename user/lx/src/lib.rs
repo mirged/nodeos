@@ -27,12 +27,17 @@
 extern crate alloc;
 
 mod errno;
+mod fork;
 mod fs;
 mod linux;
 mod unix;
 mod wl;
 mod mm;
+mod native;
 mod net;
+mod pipe;
+mod pty;
+mod stream;
 mod relay;
 mod signal;
 mod spawn;
@@ -163,6 +168,9 @@ mod nr {
     pub const GETEUID: i64 = 107;
     pub const GETEGID: i64 = 108;
     pub const GETPPID: i64 = 110;
+    pub const GETPGRP: i64 = 111;
+    pub const SETFSUID: i64 = 122;
+    pub const SETFSGID: i64 = 123;
     pub const SIGALTSTACK: i64 = 131;
     pub const ARCH_PRCTL: i64 = 158;
     pub const GETTID: i64 = 186;
@@ -185,8 +193,22 @@ mod nr {
     pub const FCHMODAT: i64 = 268;
     pub const FACCESSAT: i64 = 269;
     pub const PPOLL: i64 = 271;
+    pub const SELECT: i64 = 23;
+    pub const PSELECT6: i64 = 270;
+    pub const CLOSE_RANGE: i64 = 436;
     pub const SET_ROBUST_LIST: i64 = 273;
     pub const ACCEPT4: i64 = 288;
+    pub const SETPGID: i64 = 109;
+    pub const FCHDIR: i64 = 81;
+    pub const SETREUID: i64 = 113;
+    pub const SETREGID: i64 = 114;
+    pub const GETGROUPS: i64 = 115;
+    pub const SETGROUPS: i64 = 116;
+    pub const SETRESUID: i64 = 117;
+    pub const SETRESGID: i64 = 119;
+    pub const SETSID: i64 = 112;
+    pub const GETPGID: i64 = 121;
+    pub const GETSID: i64 = 124;
     pub const DUP3: i64 = 292;
     pub const PIPE2: i64 = 293;
     pub const PRLIMIT64: i64 = 302;
@@ -271,7 +293,7 @@ pub(crate) mod stats {
 /// Calls `SA_RESTART` restarts. Sleeps and waits for a signal never are,
 /// as on Linux.
 pub(crate) fn restartable(n: i64) -> bool {
-    !matches!(n, nr::NANOSLEEP | nr::CLOCK_NANOSLEEP | nr::PAUSE | nr::RT_SIGSUSPEND | nr::POLL | nr::PPOLL)
+    !matches!(n, nr::NANOSLEEP | nr::CLOCK_NANOSLEEP | nr::PAUSE | nr::RT_SIGSUSPEND | nr::POLL | nr::PPOLL | nr::SELECT | nr::PSELECT6)
 }
 
 pub(crate) unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
@@ -316,6 +338,9 @@ pub(crate) unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f:
             nr::READLINKAT => readlink(b as *const u8, c as *mut u8, d as usize),
             nr::POLL => fs::poll(a as *mut fs::PollFd, b as usize, c as i32),
             nr::PPOLL => fs::poll(a as *mut fs::PollFd, b as usize, ppoll_timeout(c as *const i64)),
+            nr::SELECT => fs::select(a as i32, b as *mut u64, c as *mut u64, d as *mut u64, select_timeout(e as *const i64)),
+            nr::PSELECT6 => fs::select(a as i32, b as *mut u64, c as *mut u64, d as *mut u64, ppoll_timeout(e as *const i64)),
+            nr::CLOSE_RANGE => close_range(a as u32, b as u32, c as u32),
             nr::UMASK => 0o022,
             // File modes are synthesized (there are no users); setting one
             // succeeds and changes nothing, as `ld` expects for its output.
@@ -343,7 +368,8 @@ pub(crate) unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f:
             nr::GETSOCKOPT => fs::getsockopt(a as i32, b as i32, c as i32, d as *mut u8, e as *mut u32),
             // Nothing listens: there is no way to accept a connection, and no
             // program in this tree asks to.
-            nr::ACCEPT | nr::ACCEPT4 => -ENOSYS,
+            nr::ACCEPT => fs::accept(a as i32, b as *mut u8, c as *mut u32, 0),
+            nr::ACCEPT4 => fs::accept(a as i32, b as *mut u8, c as *mut u32, d as i32),
             nr::SOCKETPAIR if a == 1 => fs::socketpair(d as *mut i32),
             nr::SOCKETPAIR => -EOPNOTSUPP,
             nr::MEMFD_CREATE => fs::memfd_create(),
@@ -368,12 +394,24 @@ pub(crate) unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f:
             nr::SET_ROBUST_LIST | nr::RSEQ => -ENOSYS,
             nr::FUTEX => thread::futex(a as u64, b as i32, c as u32, d as u64, e as u64, f as u32),
             nr::GETTID => thread::gettid(),
-            nr::GETPID => PID,
-            nr::GETPPID => 1,
+            nr::GETPID => pid(),
+            nr::GETPPID => PPID.load(Ordering::Relaxed),
+            // Every process leads its own group: there are no others.
+            nr::GETPGRP => pid(),
+            // One session, with every process leading its own group in it:
+            // asking to lead a new one succeeds and changes nothing.
+            nr::SETSID | nr::GETPGID | nr::GETSID => pid(),
+            nr::SETPGID => 0,
+            // The one user is root: the old file-system id, which nothing
+            // changes.
+            nr::SETFSUID | nr::SETFSGID => 0,
             // There are no users: authority is the handles a process holds.
             // Reporting root satisfies programs that check for it.
             nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0,
             nr::SETUID | nr::SETGID => 0,
+            // Root becoming root, and no supplementary groups.
+            nr::SETREUID | nr::SETREGID | nr::SETRESUID | nr::SETRESGID | nr::SETGROUPS | nr::GETGROUPS => 0,
+            nr::FCHDIR => fs::fchdir(a as i32),
             nr::UNAME => uname(a as *mut u8),
             nr::PRCTL => prctl(a as i32, b as *mut u8),
             nr::STATFS | nr::FSTATFS => statfs(b as *mut u8),
@@ -445,7 +483,7 @@ pub(crate) unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f:
             nr::KILL => kill(a as i32, b as i32),
             nr::TKILL => thread::kill(a as i32, b as i32),
             nr::TGKILL => {
-                if a as i64 != PID {
+                if a as i64 != pid() {
                     -ESRCH
                 } else {
                     thread::kill(b as i32, c as i32)
@@ -478,10 +516,24 @@ pub(crate) unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f:
 /// Value of `AT_FDCWD`.
 pub(crate) const AT_FDCWD: i32 = -100;
 
-/// What `getpid` reports, and the main thread's tid (`thread::MAIN_TID`). A
-/// process does not know its own koid unless the launcher sent its process
-/// handle, and the shell does not; any constant other than 0 and 1 serves.
-const PID: i64 = 2;
+/// What `getpid` reports: 2 for a process the shell started (any number
+/// other than 0 and 1 serves: a process does not know its own koid unless
+/// the launcher sent its process handle, and the shell does not), and the
+/// number its parent gave it for a forked child (`fork.rs`).
+static PID: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(2);
+/// What `getppid` reports.
+static PPID: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(1);
+
+/// This process's pid.
+pub(crate) fn pid() -> i64 {
+    PID.load(Ordering::Relaxed)
+}
+
+/// A forked child takes the pid its parent gave it.
+pub(crate) fn set_pid(pid: i64, parent: i64) {
+    PID.store(pid, Ordering::Relaxed);
+    PPID.store(parent, Ordering::Relaxed);
+}
 
 fn unimplemented(n: i64) -> i64 {
     // Report each missing syscall once: the kernel log then reads as the
@@ -577,7 +629,7 @@ unsafe fn readlink(path: *const u8, out: *mut u8, len: usize) -> i64 {
     }
     // SAFETY: the Linux contract: a NUL-terminated path.
     let path = unsafe { core::ffi::CStr::from_ptr(path.cast()) }.to_bytes();
-    let own = alloc::format!("/proc/{PID}/exe");
+    let own = alloc::format!("/proc/{}/exe", pid());
     if path != b"/proc/self/exe" && path != own.as_bytes() {
         return -EINVAL;
     }
@@ -690,8 +742,14 @@ fn kill(pid: i32, signal: i32) -> i64 {
     if !signal::valid(signal) {
         return -EINVAL;
     }
-    if pid > 0 && pid as i64 != PID {
+    if pid > 0 && pid as i64 != self::pid() {
         return spawn::kill(pid, signal);
+    }
+    // A process group: every process leads its own (`setsid`, `setpgid`
+    // change nothing), so group N is process N -- a child's, which is how
+    // tmux signals what runs in a pane.
+    if pid < -1 && -pid as i64 != self::pid() {
+        return spawn::kill(-pid, signal);
     }
     if signal != 0 {
         signal::raise_process(signal);
@@ -859,6 +917,30 @@ unsafe fn clock_nanosleep(clock: i32, flags: i32, request: *const i64) -> i64 {
 }
 
 /// `ppoll`'s timeout is a `timespec`; `poll`'s is milliseconds.
+/// `select`'s `struct timeval` as milliseconds; null is forever.
+unsafe fn select_timeout(request: *const i64) -> i32 {
+    if request.is_null() {
+        return -1;
+    }
+    // SAFETY: the Linux contract: `request` points at a timeval.
+    let (seconds, microseconds) = unsafe { (request.read(), request.add(1).read()) };
+    seconds.saturating_mul(1000).saturating_add(microseconds / 1000).clamp(0, i32::MAX as i64) as i32
+}
+
+/// `close_range(first, last, flags)`. With `CLOSE_RANGE_CLOEXEC` the
+/// descriptors are only marked, and nothing here keeps that mark: every
+/// descriptor already stays behind at `execve` (`spawn.rs`).
+fn close_range(first: u32, last: u32, flags: u32) -> i64 {
+    const CLOSE_RANGE_CLOEXEC: u32 = 4;
+    if flags & CLOSE_RANGE_CLOEXEC != 0 {
+        return 0;
+    }
+    for fd in first..=last.min(255) {
+        fs::close(fd as i32);
+    }
+    0
+}
+
 unsafe fn ppoll_timeout(request: *const i64) -> i32 {
     if request.is_null() {
         return -1;

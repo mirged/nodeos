@@ -362,6 +362,23 @@ fn handle_request(
                 input.key = Some(message);
             }
         }
+        proto::CONSOLE_STREAMS => {
+            let reply = Message::new(proto::reply_kind(message.kind)).with_payload(&[1, 1, 1]);
+            let _ = client.reply(&message, reply);
+        }
+        proto::CONSOLE_TRY_READ_KEY => {
+            let reply = match input.queue.pop_front() {
+                Some(key) => Message::new(proto::reply_kind(message.kind))
+                    .with_payload(proto::Encoded::new(key).bytes()),
+                None => {
+                    let mut reply = Message::new(proto::reply_kind(message.kind))
+                        .with_payload(&proto::encode_error(libnode::Error::ShouldWait));
+                    reply.flags = MessageFlags::ERROR;
+                    reply
+                }
+            };
+            let _ = client.reply(&message, reply);
+        }
         proto::CONSOLE_GET_CURSOR => {
             let (col, row) = screen.cursor();
             let cursor = proto::Encoded::new(proto::ConsoleCursor { col, row });

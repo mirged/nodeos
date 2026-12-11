@@ -166,18 +166,14 @@ impl Surface {
         self.damage.add(x, y, w, h);
     }
 
-    /// Write text at the cursor, wrapping and scrolling like a TTY.
+    /// Write text at the cursor, wrapping and scrolling like a TTY. The
+    /// text may move the cursor anywhere (a full-screen program's escape
+    /// sequences), so the damage is every row the grid drew in.
     pub fn write_text(&mut self, text: &str) {
-        let (_, start_row) = self.grid.cursor();
-        let scrolled = self.grid.write(&mut self.canvas, text);
-        let (_, end_row) = self.grid.cursor();
-
-        if scrolled || end_row < start_row {
-            // A scroll moves every row, so every row is damaged.
-            self.damage_all();
-        } else {
-            let (_, y, _, cell_h) = self.grid.cell_rect(0, start_row);
-            let h = (end_row - start_row + 1) * cell_h;
+        self.grid.write(&mut self.canvas, text);
+        if let Some((first, last)) = self.grid.take_dirty() {
+            let (_, y, _, cell_h) = self.grid.cell_rect(0, first);
+            let h = (last - first + 1) * cell_h;
             self.damage.add(0, y, self.canvas.width(), h);
         }
     }
