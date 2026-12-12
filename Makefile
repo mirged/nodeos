@@ -34,10 +34,14 @@ QEMU_ACCEL   ?= -accel kvm -accel tcg
 BUILD        := build
 ISODIR       := $(BUILD)/iso
 ISO          := $(BUILD)/nodeos.iso
+HOI4_ISO     := $(BUILD)/nodeos-hoi4.iso
+HOI4_ISODIR  := $(BUILD)/iso-hoi4
 ISODIR_TEST  := $(BUILD)/iso-test
 ISO_TEST     := $(BUILD)/nodeos-test.iso
 KERNEL       := target/kernel/$(PROFILE)/nodeos-kernel
 CARGO_FLAGS  := $(if $(filter release,$(PROFILE)),--release,)
+HOI4_MEM     ?= 8G
+HOI4_SMP     ?= 8
 
 # Audio. `sdl`/`pa`/`alsa` to hear it, `wav` to write build/audio.wav (what
 # `make test-audio` uses), `none` to boot with a card and nothing behind it.
@@ -49,6 +53,8 @@ AUDIODEV_ARGS ?= $(if $(filter wav,$(AUDIODEV)),wav$(comma)path=$(BUILD)/audio.w
 # (docs/FILESYSTEM.md). DISK_FORMAT=fat builds a FAT image with mtools
 # instead, which NodeOS still mounts. scripts/disk reads and writes either.
 DISK         ?= $(BUILD)/disk.img
+HOI4_DISK    ?= $(BUILD)/hoi4-disk.img
+VM_FILES     := $(BUILD)/vm/vmlinuz $(BUILD)/vm/initrd.gz
 DISK_SIZE_MB ?= 256
 DISK_FORMAT  ?= nodefs
 # The modules GRUB boots (grub/grub.cfg). On the disk they live in
@@ -81,14 +87,14 @@ LIBLX        := $(LX_DIR)/liblx.a
 
 # `-boot d` matters: the FAT image `make disk` builds has a boot signature of
 # its own, and the BIOS would boot it instead of the CD.
-QEMU_FLAGS   := -machine q35 -cpu $(QEMU_CPU) -smp $(QEMU_SMP) -m $(QEMU_MEM) \
+QEMU_FLAGS   = -machine q35 -cpu $(QEMU_CPU) -smp $(QEMU_SMP) -m $(QEMU_MEM) \
                 -no-reboot -no-shutdown -boot d \
                 -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
                 -audiodev $(AUDIODEV_ARGS),id=snd0 -device AC97,audiodev=snd0 \
                 -netdev user,id=net0 -device e1000,netdev=net0 \
                 -drive file=$(DISK),if=virtio,format=raw
 
-.PHONY: all build kernel tools user modules iso disk run run-hollywood run-vm test-vm debug sysroot lx lx-apps curl kirc mlcde gcc demo-video \
+.PHONY: all build kernel tools user modules iso disk run run-hoi4 hoi4-disk run-hollywood run-vm test-vm debug sysroot lx lx-apps curl kirc mlcde gcc demo-video \
         test test-fs test-apps test-video test-cc test-edit test-audio test-shell test-desktop test-shell-parser test-fat-read test-terminal test-doom-libc test-lua test-linux test-gl \
         test-net test-curl test-kirc test-gcc \
         test-shell-features test-editor test-nodefs stress test-stress \
@@ -101,6 +107,25 @@ build: iso disk
 
 run: $(ISO) $(DISK)
 	$(QEMU) $(QEMU_ACCEL) $(QEMU_FLAGS) -cdrom $(ISO) -serial stdio
+
+hoi4-disk: $(ISO) lx-apps $(VM_FILES)
+	scripts/build-hoi4-disk.sh --out "$(HOI4_DISK)"
+	$(DISKTOOL) mkdir "$(HOI4_DISK)" /system/vm
+	$(DISKTOOL) put "$(HOI4_DISK)" $(VM_FILES) /system/vm/
+	$(DISKTOOL) put "$(HOI4_DISK)" tools/hoi4/hoi4 /home/hoi4
+
+run-hoi4: QEMU_MEM = $(HOI4_MEM)
+run-hoi4: QEMU_SMP = $(HOI4_SMP)
+run-hoi4: DISK = $(HOI4_DISK)
+run-hoi4: $(HOI4_ISO) lx-apps $(VM_FILES)
+	@if [ ! -f "$(HOI4_DISK)" ]; then \
+	  $(MAKE) --no-print-directory hoi4-disk || exit $$?; \
+	fi
+	$(DISKTOOL) mkdir "$(HOI4_DISK)" /system/vm
+	$(DISKTOOL) put "$(HOI4_DISK)" $(LX_DIR)/*.nxf /system/commands/
+	$(DISKTOOL) put "$(HOI4_DISK)" $(VM_FILES) /system/vm/
+	$(DISKTOOL) put "$(HOI4_DISK)" tools/hoi4/hoi4 /home/hoi4
+	$(QEMU) $(QEMU_ACCEL) $(QEMU_FLAGS) -cdrom $(HOI4_ISO) -serial stdio
 
 # The same, with Debian's hollywood and what it runs (tmux, htop, cmatrix,
 # ...) copied from this host into /system/linux (scripts/build-hollywood.sh;
@@ -122,7 +147,6 @@ run-hollywood: lx-apps $(ISO) $(DISK) $(HOLLYWOOD_ROOT)/usr/bin/hollywood
 # A Linux kernel as a guest under NodeOS's hypervisor (docs/VM.md): this
 # host's kernel and a busybox initramfs in /system/vm; type `vm` at the
 # shell. Needs KVM with nested virtualization on the host.
-VM_FILES := $(BUILD)/vm/vmlinuz $(BUILD)/vm/initrd.gz
 VM_MEM   ?= 2G
 run-vm: $(ISO) $(DISK) $(VM_FILES)
 	$(DISKTOOL) mkdir $(DISK) /system/vm
@@ -272,6 +296,15 @@ $(ISO): kernel modules grub/grub.cfg
 	cp grub/grub.cfg $(ISODIR)/boot/grub/grub.cfg
 	cp $(MODULE_DIR)/*.nxf $(ISODIR)/boot/
 	grub-mkrescue -o $(ISO) $(ISODIR)
+
+# HOI4 needs at least 1280x720. Keep the larger-mode boot default on its ISO
+# only; unlike scripts/run-hoi4.sh, this target leaves the shell interactive.
+$(HOI4_ISO): $(ISO)
+	rm -rf $(HOI4_ISODIR)
+	mkdir -p $(HOI4_ISODIR)
+	cp -r $(ISODIR)/. $(HOI4_ISODIR)/
+	sed -i 's/^set default=0/set default=1/; s/^set timeout=5/set timeout=1/' $(HOI4_ISODIR)/boot/grub/grub.cfg
+	grub-mkrescue -o $(HOI4_ISO) $(HOI4_ISODIR)
 
 # The headless self-test ISO: just enough to run `init` and exit. Built on
 # demand by `make test`.
@@ -579,6 +612,8 @@ help:
 	  '' \
 	  '  make          Build the kernel, userspace, ISO and disk' \
 	  '  make run      Boot the full-screen shell in QEMU' \
+	  '  make run-hoi4  Boot NodeOS; type source /home/hoi4 to start the game' \
+	  '  make hoi4-disk Rebuild the HOI4 disk and bundle Linux guest files' \
 	  '  make usb      Build a USB stick image for real machines (docs/HARDWARE.md)' \
 	  '  make run-hollywood  Boot with Debian'"'"'s hollywood (tmux and its widgets) in /system/linux' \
 	  '  make run-vm        Boot with a Linux guest ready: type vm (KVM with nesting; docs/VM.md)' \

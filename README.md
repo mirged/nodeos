@@ -344,11 +344,16 @@ main menu in about three minutes, and a campaign starts and plays, at 4-6
 frames a second on 8 virtual CPUs. You need your own copy of the game:
 
 ```sh
-scripts/build-goldberg.sh   # the Steam API without the Steam client
-make build/nodeos.iso
-scripts/build-hoi4-disk.sh  # copies the game from your Steam library
-scripts/run-hoi4.sh         # opens a QEMU window to play in
+make run-hoi4  # boots the interactive NodeOS shell with the game disk attached
 ```
+
+The system boots to the shell; it does not start the game automatically. Type
+`source /home/hoi4` when you want to launch it.
+
+The HOI4 disk also includes the Linux kernel and initramfs for NodeOS's `vm`
+command. The first run needs your Steam game files and a host kernel/initramfs
+build environment; the guest needs nested KVM enabled on the host
+([`docs/VM.md`](docs/VM.md)). `make hoi4-disk` rebuilds the disk image.
 
 [`docs/HOI4.md`](docs/HOI4.md) is the plan and the record: each milestone,
 what the game needed from the kernel and liblx, and where the time goes.

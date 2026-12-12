@@ -317,10 +317,11 @@ backend as `test-audio` does.
 The game reaches its main menu, and the menu answers the mouse.
 `scripts/build-hoi4-disk.sh` builds `build/hoi4-disk.img`, one 12 GB NodeFS
 disk with the system, the Linux root and the game at `/games/hoi4`. It
-takes 44 seconds. `scripts/run-hoi4.sh` boots it at 1280x800 and starts
-the game from the shell with `SDL_AUDIODRIVER=dummy` until M6. It takes
-screenshots, and the game reaches the menu in about three minutes. What
-the game needed, in the order it found them:
+takes 44 seconds. `make run-hoi4` boots NodeOS interactively at 1280x800 with
+the game disk attached; `source /home/hoi4` starts the game on demand.
+`scripts/run-hoi4.sh` remains the automated launcher used for screenshots and
+testing. The game reaches the menu in about three minutes. What the game
+needed, in the order it found them:
 
 * `/dev/urandom` and `/dev/random`. The game polled for `/dev/urandom` and
   went no further.

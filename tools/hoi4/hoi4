@@ -1,0 +1,10 @@
+# Start Hearts of Iron IV from the NodeOS shell with: source /home/hoi4
+export HOME=/home
+export LD_LIBRARY_PATH=/games/hoi4/goldberg:/games/hoi4
+export SteamAppId=394360
+export SteamGameId=394360
+export SDL_VIDEODRIVER=wayland
+export SDL_AUDIODRIVER=dummy
+export LIBGL_ALWAYS_SOFTWARE=1
+cd /games/hoi4
+/games/hoi4/hoi4 -gdpr-compliant

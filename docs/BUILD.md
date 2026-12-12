@@ -89,6 +89,8 @@ download or copy large things: `scripts/build-gcc.sh` (GCC and binutils for
 NodeOS), `scripts/build-linux-root.sh` (a Linux root from the host's
 libraries), and for Hearts of Iron IV `scripts/build-goldberg.sh`,
 `scripts/build-hoi4-disk.sh` and `scripts/run-hoi4.sh` (docs/HOI4.md).
+For interactive play, use `make run-hoi4`; the shell starts the game only
+when you type `source /home/hoi4`.
 
 ## Three cargo workspaces, on purpose
 
