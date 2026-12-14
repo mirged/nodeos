@@ -7,6 +7,8 @@ use core::arch::x86_64::{__cpuid_count, _rdtsc};
 
 use libnode::abi::types::GuestRegs;
 
+const BRAND_PADDING: u32 = u32::from_le_bytes(*b"    ");
+
 pub struct CpuModel {
     pub tsc_hz: u64,
     xcr0: u64,
@@ -112,7 +114,26 @@ impl CpuModel {
                 // LAHF, ABM, PREFETCHW only.
                 c &= (1 << 0) | (1 << 5) | (1 << 8);
             }
-            0x8000_0002..=0x8000_0006 | 0x8000_0008 => {}
+            0x8000_0002 => {
+                (a, b, c, d) = (
+                    u32::from_le_bytes(*b"Node"),
+                    u32::from_le_bytes(*b"OS V"),
+                    u32::from_le_bytes(*b"irtu"),
+                    u32::from_le_bytes(*b"al C"),
+                );
+            }
+            0x8000_0003 => {
+                (a, b, c, d) = (
+                    u32::from_le_bytes(*b"ore "),
+                    BRAND_PADDING,
+                    BRAND_PADDING,
+                    BRAND_PADDING,
+                );
+            }
+            0x8000_0004 => {
+                (a, b, c, d) = (BRAND_PADDING, BRAND_PADDING, BRAND_PADDING, BRAND_PADDING)
+            }
+            0x8000_0005..=0x8000_0006 | 0x8000_0008 => {}
             0x8000_0007 => {
                 // Invariant TSC only.
                 (a, b, c) = (0, 0, 0);

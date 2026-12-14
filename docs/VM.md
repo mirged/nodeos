@@ -56,9 +56,9 @@ thread's.
   one-shot channel 0, channel 2 gated through port 0x61), a 16550A on
   0x3F8/IRQ 4, and the CMOS clock.
 - `cpu.rs` filters `cpuid`. It hides the APIC, x2APIC, VMX, MONITOR, PCID,
-  PKU, XSAVES and perfmon, and sets the hypervisor bit. It also states the
-  TSC frequency in leaf 0x15, measured against the NodeOS clock, so Linux
-  never calibrates against a timer.
+  PKU, XSAVES and perfmon, reports the brand as `NodeOS Virtual Core`, and sets
+  the hypervisor bit. It also states the TSC frequency in leaf 0x15, measured
+  against the NodeOS clock, so Linux never calibrates against a timer.
 
 The guest's serial port is the NodeOS console: output is written to it, and
 key presses are polled every 10 ms and fed to the UART. Every guest line is
@@ -75,11 +75,12 @@ Defaults: 256 MiB, `/system/vm/vmlinuz`, `/system/vm/initrd.gz`, and
 ## The guest
 
 `scripts/build-vm-initrd.sh` copies this host's newest `/boot/vmlinuz-*`
-and packs this host's static busybox (`apt install busybox-static`) with a
-small `/init` into `build/vm/initrd.gz`. Debian's stock kernel needs nothing
+and packs this host's static busybox and fastfetch, with fastfetch's shared
+libraries and a small `/init`, into `build/vm/initrd.gz`. Install them with
+`apt install busybox-static fastfetch`. Debian's stock kernel needs nothing
 special: the 8250 driver is built in. Both files are built on demand and put
-in `/system/vm` by `make run-vm` / `make test-vm`. They are GPL software from
-the host, packaged like the hollywood bundle, and are not part of this tree.
+in `/system/vm` by `make run-vm` / `make test-vm`. They are host software,
+packaged like the hollywood bundle, and are not part of this tree.
 
 ## What is not here yet
 

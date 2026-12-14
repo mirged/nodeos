@@ -48,6 +48,9 @@ expect_in "is running as a guest of NodeOS."
 expect "vmtest: uname Linux x86_64"
 expect "vmtest: cpus 1"
 expect "vmtest: sum 42"
+expect "Kernel:"
+expect "CPU: NodeOS Virtual Core"
+expect "vmtest: fastfetch ok"
 expect "vmtest: slept"
 if plain_log | grep -F "${EXPECT_PREFIX}" | grep -E "WARNING:|BUG:|Call Trace" >/dev/null; then
     echo "${NAME}: FAIL -- the guest kernel warned:" >&2
