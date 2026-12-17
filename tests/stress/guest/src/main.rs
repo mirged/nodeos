@@ -1114,7 +1114,12 @@ extern "C" fn fuzz_worker(index: u64) -> ! {
         // A new object goes into the pool, and the one it displaces is
         // closed, so the case does not leak its way into the known
         // resource-accounting failures.
-        if raw > 0 && matches!(call, Syscall::MemoryAllocate | Syscall::CapabilityDuplicate) {
+        if raw > 0
+            && matches!(
+                call,
+                Syscall::MemoryAllocate | Syscall::CapabilityDuplicate | Syscall::ProcessCreate | Syscall::GuestCreate | Syscall::VcpuCreate
+            )
+        {
             // Slots below FUZZ_FIXED belong to the main loop.
             let slot = &FUZZ_HANDLES[(FUZZ_FIXED as u64 + rng.below((FUZZ_POOL - FUZZ_FIXED) as u64)) as usize];
             let old = slot.swap(raw as u64, Ordering::Relaxed);

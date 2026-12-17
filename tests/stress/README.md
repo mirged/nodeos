@@ -162,7 +162,18 @@ own address space are steered into the scratch buffer, and wait deadlines are
 kept to a few milliseconds. A watchdog replaces any worker that stays blocked.
 The case runs with stress.nxf's own capabilities (`CHANNEL`, `MEMORY`), so it
 reaches the process, device and hypervisor calls only as far as their
-capability check. Build with `STRESS_CAPS` to go further.
+capability check. To go further, grant what the shell can pass on:
+
+```sh
+make test-stress DISK=build/disk-test.img CASES=fuzz-syscalls \
+  STRESS_CAPS="--cap MEMORY --cap PROCESS --cap CHANNEL --cap CLOCK --cap DEBUG --cap LOAD --cap VIRTUALIZE"
+```
+
+Then it creates, loads, clones and starts child processes, guests and
+vCPUs, and turns the profiler on and off. Children that fault are theirs to
+do. The harness counts only faults in the stress process itself, which the
+kernel now names in its fault report. Run `make stress` again afterwards:
+`caps-undeclared` expects the default capabilities.
 
 At the end it notes how many calls the kernel accepted, per syscall number.
 

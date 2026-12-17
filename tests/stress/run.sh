@@ -100,7 +100,9 @@ await_case() {
             return 0
         fi
         expect="$(line_of "STRESS-EXPECT-FAULT ${case}")"
-        fault="$(line_of "fatal exception in user mode")"
+        # Only the stress process's own faults: a fuzz case may create
+        # children that fault, which is theirs to do.
+        fault="$(line_of "\"${GUEST_NXF}\")")"
         if [[ -n "${fault}" ]]; then
             begin="$(line_of "STRESS-BEGIN ${case}")"
             if [[ -n "${expect}" ]] && (( fault > expect )); then

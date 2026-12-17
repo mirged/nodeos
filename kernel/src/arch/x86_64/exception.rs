@@ -196,7 +196,7 @@ fn handle_exception(frame: &mut TrapFrame, page_fault: Option<(u64, PageFaultErr
     if frame.from_user() {
         if let Some(proc) = current_process() {
             kprintln!();
-            error!("fatal exception in user mode (PID {})", proc.pid());
+            error!("fatal exception in user mode (PID {}, {:?})", proc.pid(), proc.name());
             kprintln!("  vector {vector} -- {}", vector_name(vector));
             if let Some((address, err)) = page_fault {
                 kprintln!("  faulting address {address:#018x} ({err})");
