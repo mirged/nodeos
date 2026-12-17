@@ -31,6 +31,7 @@ pub mod log;
 pub mod mm;
 pub mod obj;
 pub mod panic;
+pub mod prof;
 pub mod rt;
 pub mod sched;
 pub mod selftest;

@@ -228,6 +228,8 @@ fn dispatch(syscall: Syscall, args: &Args, frame: &mut TrapFrame) -> Result<i64,
             let pages = if args.a0 == 0 { stats.managed_pages } else { stats.free_pages };
             Ok((pages * 4096) as i64)
         }
+        Syscall::SystemSnapshot => sys_system_snapshot(args),
+        Syscall::ProfileControl => sys_profile_control(args),
         Syscall::ThreadGetFsBase => Ok(sched::current_thread().ok_or(Error::BadState)?.fs_base() as i64),
         Syscall::GuestCreate => sys_guest_create(),
         Syscall::GuestMap => sys_guest_map(args),
@@ -1429,6 +1431,88 @@ fn sys_object_signal(args: &Args) -> Result<i64, Error> {
     }
     handle.object().header().signals().update(set, clear);
     Ok(0)
+}
+
+/// `profile_control(op, arg, buf, len)`; see `nodeos_abi::Syscall`.
+fn sys_profile_control(args: &Args) -> Result<i64, Error> {
+    use nodeos_abi::types::ProfileSample;
+    if !current()?.granted().contains(CapClass::Debug) {
+        return Err(Error::AccessDenied);
+    }
+    match args.a0 {
+        0 => crate::prof::start(args.a1),
+        1 => crate::prof::stop(),
+        2 => {
+            let size = core::mem::size_of::<ProfileSample>();
+            let (taken, _) = crate::prof::counts();
+            let first = args.a1 as usize;
+            let room = args.a3 as usize / size;
+            let mut written = 0;
+            for index in first..taken.min(first.saturating_add(room)) {
+                if let Some(sample) = crate::prof::get(index) {
+                    uaccess::write_struct(args.a2 + (written * size) as u64, &sample)?;
+                    written += 1;
+                }
+            }
+            return Ok(written as i64);
+        }
+        3 => {
+            let (taken, dropped) = crate::prof::counts();
+            return Ok((dropped.min(u32::MAX as u64) << 32 | taken as u64) as i64);
+        }
+        _ => return Err(Error::InvalidArgument),
+    }
+    Ok(0)
+}
+
+/// `system_snapshot(buf, len) -> bytes written`
+fn sys_system_snapshot(args: &Args) -> Result<i64, Error> {
+    use nodeos_abi::types::{ProcessRecord, SystemHeader, SNAPSHOT_CPUS};
+    if !current()?.granted().contains(CapClass::Debug) {
+        return Err(Error::AccessDenied);
+    }
+    let (buf, len) = (args.a0, args.a1 as usize);
+    let header_len = core::mem::size_of::<SystemHeader>();
+    let record_len = core::mem::size_of::<ProcessRecord>();
+    if len < header_len {
+        return Err(Error::InvalidArgument);
+    }
+    let processes = crate::task::process::all();
+    let fit = ((len - header_len) / record_len).min(processes.len());
+    let stats = crate::mm::phys::stats();
+    let mut header = SystemHeader {
+        uptime_ns: time::now_ns(),
+        cpus: sched::online_cpus() as u32,
+        processes: fit as u32,
+        total_processes: processes.len() as u32,
+        memory_total: (stats.managed_pages * 4096) as u64,
+        memory_free: (stats.free_pages * 4096) as u64,
+        ..SystemHeader::default()
+    };
+    for (cpu, idle) in header.idle_ns.iter_mut().enumerate().take(SNAPSHOT_CPUS) {
+        *idle = sched::idle_ns(cpu);
+    }
+    uaccess::write_struct(buf, &header)?;
+    for (index, process) in processes.iter().take(fit).enumerate() {
+        let mut record = ProcessRecord {
+            pid: process.pid(),
+            parent: process.parent().map_or(0, |p| p.pid()),
+            cpu_ns: process.cpu_ns(),
+            mapped_bytes: process.space().mapped_bytes(),
+            threads: process.live_threads() as u32,
+            state: match process.state() {
+                crate::task::process::ProcessState::Building => 0,
+                crate::task::process::ProcessState::Running => 1,
+                crate::task::process::ProcessState::Terminated => 2,
+            },
+            name: [0; 32],
+        };
+        let name = process.name();
+        let n = name.len().min(31);
+        record.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+        uaccess::write_struct(buf + (header_len + index * record_len) as u64, &record)?;
+    }
+    Ok((header_len + fit * record_len) as i64)
 }
 
 /// `debug_log(ptr, len) -> status`

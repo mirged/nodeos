@@ -628,3 +628,77 @@ pub struct VcpuRun {
     /// Out: the hardware exit qualification.
     pub qualification: u64,
 }
+
+/// Most CPUs a [`SystemHeader`] reports.
+pub const SNAPSHOT_CPUS: usize = 64;
+
+/// The start of a `system_snapshot` reply.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SystemHeader {
+    /// Nanoseconds since boot when the snapshot was taken.
+    pub uptime_ns: u64,
+    /// CPUs running the scheduler.
+    pub cpus: u32,
+    /// Process records that follow.
+    pub processes: u32,
+    /// Live processes, including those that did not fit.
+    pub total_processes: u32,
+    /// Zero.
+    pub _reserved: u32,
+    /// Bytes of RAM the kernel manages.
+    pub memory_total: u64,
+    /// Bytes of RAM free.
+    pub memory_free: u64,
+    /// Per CPU, nanoseconds spent idle since boot.
+    pub idle_ns: [u64; SNAPSHOT_CPUS],
+}
+
+impl Default for SystemHeader {
+    fn default() -> Self {
+        Self {
+            uptime_ns: 0,
+            cpus: 0,
+            processes: 0,
+            total_processes: 0,
+            _reserved: 0,
+            memory_total: 0,
+            memory_free: 0,
+            idle_ns: [0; SNAPSHOT_CPUS],
+        }
+    }
+}
+
+/// One process in a `system_snapshot` reply.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessRecord {
+    /// Process id.
+    pub pid: u64,
+    /// 0 for none (started by the kernel, or the parent is gone).
+    pub parent: u64,
+    /// CPU time of all its threads, the exited ones included.
+    pub cpu_ns: u64,
+    /// Bytes of address space mapped.
+    pub mapped_bytes: u64,
+    /// Threads that have not exited.
+    pub threads: u32,
+    /// 0 building, 1 running, 2 terminated (but still referenced).
+    pub state: u32,
+    /// Name, NUL-padded.
+    pub name: [u8; 32],
+}
+
+/// One `profile_control` sample: where a CPU was at a timer tick.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProfileSample {
+    /// The interrupted instruction.
+    pub rip: u64,
+    /// The process whose thread was running (0: a kernel thread or idle).
+    pub pid: u64,
+    /// Which CPU.
+    pub cpu: u32,
+    /// 1 if the CPU was in user mode, 0 in the kernel.
+    pub user: u32,
+}

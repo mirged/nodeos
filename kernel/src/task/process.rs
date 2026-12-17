@@ -28,6 +28,15 @@ use super::thread::{Thread, ThreadState};
 
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 
+/// Every user process, weakly: what `system_snapshot` lists. A process
+/// leaves when its last reference goes.
+static REGISTRY: IrqSpinLock<Vec<Weak<Process>>> = IrqSpinLock::new(Vec::new());
+
+/// The live user processes, oldest first.
+pub fn all() -> Vec<Arc<Process>> {
+    REGISTRY.lock().iter().filter_map(Weak::upgrade).collect()
+}
+
 /// Lifecycle state of a process.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProcessState {
@@ -63,6 +72,8 @@ pub struct Process {
     /// means all of it. See `task::upcall` and `process_set_native_range`.
     native_start: AtomicU64,
     native_end: AtomicU64,
+    /// CPU time of threads that have exited.
+    retired_ns: AtomicU64,
 }
 
 impl Process {
@@ -84,8 +95,13 @@ impl Process {
             upcall_entry: AtomicU64::new(0),
             native_start: AtomicU64::new(0),
             native_end: AtomicU64::new(0),
+            retired_ns: AtomicU64::new(0),
         });
         process.header.set_name(name);
+        let mut registry = REGISTRY.lock();
+        registry.retain(|weak| weak.strong_count() > 0);
+        registry.push(Arc::downgrade(&process));
+        drop(registry);
         Some(process)
     }
 
@@ -111,6 +127,7 @@ impl Process {
             upcall_entry: AtomicU64::new(0),
             native_start: AtomicU64::new(0),
             native_end: AtomicU64::new(0),
+            retired_ns: AtomicU64::new(0),
         });
         process.header.set_name("kernel");
         process
@@ -218,6 +235,12 @@ impl Process {
         self.threads.lock().clone()
     }
 
+    /// CPU time of every thread it has had.
+    pub fn cpu_ns(&self) -> u64 {
+        let live: u64 = self.threads.lock().iter().map(|t| t.runtime_ns()).sum();
+        self.retired_ns.load(Ordering::Relaxed) + live
+    }
+
     /// Number of threads that have not exited.
     pub fn live_threads(&self) -> usize {
         self.threads.lock().iter().filter(|t| t.state() != ThreadState::Dead).count()
@@ -285,7 +308,13 @@ impl Process {
     /// Called when a thread exits; terminates the process when the last one
     /// goes.
     pub fn thread_exited(self: &Arc<Self>, thread: &Arc<Thread>) {
-        self.threads.lock().retain(|t| !Arc::ptr_eq(t, thread));
+        let mut threads = self.threads.lock();
+        let before = threads.len();
+        threads.retain(|t| !Arc::ptr_eq(t, thread));
+        if threads.len() != before {
+            self.retired_ns.fetch_add(thread.runtime_ns(), Ordering::Relaxed);
+        }
+        drop(threads);
         if self.threads.lock().iter().all(|t| t.state() == ThreadState::Dead) && !self.is_dying() {
             self.terminate(thread.exit_code());
         }

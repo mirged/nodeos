@@ -172,11 +172,28 @@ pub enum Syscall {
     /// mouse device, as a userspace driver (USB HID) that translates its
     /// reports into the PS/2 streams the display broker reads. Needs `WRITE`.
     DeviceWrite = 58,
+    /// `system_snapshot(buf, len) -> bytes`: a [`SystemHeader`] followed by
+    /// one [`ProcessRecord`] per live process, as many as fit. Needs the
+    /// `DEBUG` class: a list of everything running is authority over
+    /// nothing, but it is knowledge a confined program should not have.
+    ///
+    /// [`SystemHeader`]: crate::types::SystemHeader
+    /// [`ProcessRecord`]: crate::types::ProcessRecord
+    SystemSnapshot = 59,
+    /// `profile_control(op, arg, buf, len)`: the sampling profiler. `op` 0
+    /// starts it (forgetting earlier samples) for process `arg`, or every
+    /// process when `arg` is 0; 1 stops it; 2 copies samples from index
+    /// `arg` into `buf` as [`ProfileSample`]s and returns how many; 3
+    /// returns the number taken, with the number dropped in the upper 32
+    /// bits. Needs the `DEBUG` class.
+    ///
+    /// [`ProfileSample`]: crate::types::ProfileSample
+    ProfileControl = 60,
 }
 
 impl Syscall {
     /// Highest implemented syscall number.
-    pub const MAX: u64 = Self::DeviceWrite as u64;
+    pub const MAX: u64 = Self::ProfileControl as u64;
 
     /// Decode a raw syscall number.
     pub const fn from_u64(value: u64) -> Option<Self> {
@@ -243,7 +260,9 @@ impl Syscall {
             55 => Self::VcpuRun,
             56 => Self::VcpuGetState,
             57 => Self::VcpuSetState,
-            _ => Self::DeviceWrite,
+            58 => Self::DeviceWrite,
+            59 => Self::SystemSnapshot,
+            _ => Self::ProfileControl,
         })
     }
 
@@ -283,6 +302,8 @@ impl Syscall {
             Self::DevicePioWrite => "device_pio_write",
             Self::DeviceDmaAlloc => "device_dma_alloc",
             Self::DeviceWrite => "device_write",
+            Self::SystemSnapshot => "system_snapshot",
+            Self::ProfileControl => "profile_control",
             Self::ThreadSetFsBase => "thread_set_fs_base",
             Self::FutexWait => "futex_wait",
             Self::FutexWake => "futex_wake",

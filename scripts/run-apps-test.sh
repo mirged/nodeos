@@ -31,6 +31,8 @@ run_app() {
 }
 
 run_app "run /system/commands/sysinfo.nxf" "sysinfo: done" "sysinfo completed"
+run_app "top" "top: done" "top listed processes"
+run_app "prof 2" "prof: done" "prof sampled the CPUs"
 run_app "run /system/commands/tree.nxf"    "tree: [0-9]* director" "tree walked the filesystem"
 run_app "run /system/commands/bench.nxf"   "bench: done" "bench completed"
 

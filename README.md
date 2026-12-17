@@ -78,7 +78,9 @@ the `.bap` videos in `/home/videos`, full-screen playback with sound, seeking,
 volume, repeat and colour themes (`H` while playing lists the keys). The disk
 ships with a homebrew demo generated at build time; add your own with
 `user/video/tools/encode.sh` (see `videos/README.md`). Other commands include
-`sysinfo`, `tree` and `bench`, and the disk's layout is in
+`sysinfo`, `tree`, `bench`, `top` (CPU use per CPU and per process) and
+`prof` (a sampling profiler; `scripts/prof-report.py` names the hot
+functions from the serial log), and the disk's layout is in
 [`docs/LAYOUT.md`](docs/LAYOUT.md). Every other target is a debug or CI check; `make help`
 lists them all.
 

@@ -148,6 +148,9 @@ pub struct Thread {
     header: ObjectHeader,
     tid: u64,
     process: Weak<Process>,
+    /// The process's id, readable without upgrading `process` (the
+    /// profiler reads it in the timer interrupt).
+    pid: u64,
     state: AtomicU32,
     /// Kernel stack. `None` for the adopted boot context, which runs on the
     /// stack the linker reserved.
@@ -299,6 +302,7 @@ impl Thread {
             header: ObjectHeader::new(ObjectType::Thread, Signals::NONE),
             tid: NEXT_TID.fetch_add(1, Ordering::Relaxed),
             process: Arc::downgrade(process),
+            pid: process.pid(),
             state: AtomicU32::new(ThreadState::Ready as u32),
             stack: Some(stack),
             saved_rsp: UnsafeCell::new(switch_rsp),
@@ -331,6 +335,7 @@ impl Thread {
             header: ObjectHeader::new(ObjectType::Thread, Signals::NONE),
             tid: NEXT_TID.fetch_add(1, Ordering::Relaxed),
             process: Arc::downgrade(process),
+            pid: process.pid(),
             state: AtomicU32::new(ThreadState::Running as u32),
             stack: None,
             saved_rsp: UnsafeCell::new(0),
@@ -357,6 +362,11 @@ impl Thread {
     /// Thread id, unique for the lifetime of the boot.
     pub fn tid(&self) -> u64 {
         self.tid
+    }
+
+    /// Its process's id, even after the process is gone.
+    pub fn pid(&self) -> u64 {
+        self.pid
     }
 
     /// The process this thread belongs to, if it is still alive.

@@ -210,6 +210,12 @@ modules: tools user
 	$(NXFPACK) $(USER_DIR)/sysinfo -o $(MODULE_DIR)/sysinfo.nxf --name sysinfo \
 		--cap CHANNEL --cap MEMORY --cap CLOCK --cap FILE_READ \
 		--stack 256K --heap 2M --max-memory 16M
+	$(NXFPACK) $(USER_DIR)/top -o $(MODULE_DIR)/top.nxf --name top \
+		--cap CHANNEL --cap MEMORY --cap CLOCK --cap DEBUG \
+		--stack 256K --heap 2M --max-memory 16M
+	$(NXFPACK) $(USER_DIR)/prof -o $(MODULE_DIR)/prof.nxf --name prof \
+		--cap CHANNEL --cap MEMORY --cap CLOCK --cap DEBUG \
+		--stack 256K --heap 8M --max-memory 32M
 	$(NXFPACK) $(USER_DIR)/tree -o $(MODULE_DIR)/tree.nxf --name tree \
 		--cap CHANNEL --cap MEMORY --cap FILE_READ \
 		--stack 256K --heap 2M --max-memory 16M

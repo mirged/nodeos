@@ -175,6 +175,15 @@ pub fn cpu_online(cpu: usize) -> bool {
     cpu < MAX_CPUS && scheduler(cpu).online.load(Ordering::Acquire)
 }
 
+/// Nanoseconds `cpu` has spent in its idle thread, as the timer tick
+/// charges it.
+pub fn idle_ns(cpu: usize) -> u64 {
+    if cpu >= MAX_CPUS {
+        return 0;
+    }
+    scheduler(cpu).idle.lock().as_ref().map_or(0, |idle| idle.runtime_ns())
+}
+
 /// Number of CPUs running the scheduler.
 pub fn online_cpus() -> usize {
     (0..MAX_CPUS).filter(|cpu| scheduler(*cpu).online.load(Ordering::Acquire)).count()
@@ -372,7 +381,7 @@ pub fn kill(thread: &Arc<Thread>) {
 }
 
 /// The scheduler tick, called from the timer interrupt.
-fn tick(_frame: &mut TrapFrame) {
+fn tick(frame: &mut TrapFrame) {
     if !is_enabled() {
         return;
     }
@@ -393,6 +402,7 @@ fn tick(_frame: &mut TrapFrame) {
 
     let Some(current) = sched.current.lock().clone() else { return };
     current.charge(delta);
+    crate::prof::sample(frame, cpu, current.pid());
 
     // Charge virtual runtime inversely to weight: a thread with twice the
     // weight accumulates virtual time at half the rate, so the fair-share queue
