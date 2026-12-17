@@ -126,6 +126,7 @@ QEMU is forgiving in ways laptops are not. What changed:
   hangs (the *safe mode* GRUB entry).
 * `nodeos.selftest=off` skips the kernel's boot-time self-tests, which are
   most of its boot time. `make test` still runs them.
+* `nodeos.tickless=off` keeps idle CPUs ticking (docs/ARCHITECTURE.md).
 
 ## What does not work yet
 

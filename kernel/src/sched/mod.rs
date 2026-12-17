@@ -68,6 +68,10 @@ struct CpuScheduler {
     /// Whether this CPU is running a thread other than its idle thread:
     /// placement counts it with the queue.
     busy: AtomicBool,
+    /// Whether this CPU is halted with its timer stopped ([`idle_loop`]):
+    /// work queued behind a busy CPU has to be pushed to it, since it no
+    /// longer wakes up to steal.
+    tickless: AtomicBool,
 }
 
 impl CpuScheduler {
@@ -82,6 +86,7 @@ impl CpuScheduler {
             prev: IrqSpinLock::new(None),
             online: AtomicBool::new(false),
             busy: AtomicBool::new(false),
+            tickless: AtomicBool::new(false),
         }
     }
 }
@@ -89,6 +94,28 @@ impl CpuScheduler {
 static SCHEDULERS: [CpuScheduler; MAX_CPUS] = [const { CpuScheduler::new() }; MAX_CPUS];
 static KERNEL_PROCESS: Once<Arc<Process>> = Once::new();
 static ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Whether idle CPUs other than the boot CPU stop their tick (`nodeos.tickless=off` clears it).
+static TICKLESS: AtomicBool = AtomicBool::new(true);
+
+/// Keep every CPU's tick running, idle or not.
+pub fn disable_tickless() {
+    TICKLESS.store(false, Ordering::Relaxed);
+}
+
+/// Wake one CPU that is idle with its tick stopped, so that it steals the
+/// work waiting on `cpu`'s queue.
+fn kick_tickless(cpu: usize) {
+    let Some(target) = (0..MAX_CPUS).find(|c| *c != cpu && scheduler(*c).tickless.load(Ordering::Acquire)) else {
+        return;
+    };
+    // Cleared here, so that the next busy tick picks a different CPU rather
+    // than sending this one a second IPI before it has woken.
+    scheduler(target).tickless.store(false, Ordering::Release);
+    if let Some(block) = percpu::by_id(target) {
+        // SAFETY: every online CPU has the reschedule vector installed.
+        unsafe { crate::arch::x86_64::apic::send_reschedule(block.lapic_id.load(Ordering::Relaxed)) };
+    }
+}
 
 fn this_cpu() -> usize {
     if percpu::is_ready() {
@@ -429,9 +456,18 @@ fn tick(frame: &mut TrapFrame) {
         false
     };
 
-    let preempt = expired || sched.queue.lock().should_preempt(&params) || params.over_budget();
-    if preempt {
-        percpu::current().need_resched.store(true, Ordering::Relaxed);
+    let waiting = {
+        let queue = sched.queue.lock();
+        let preempt = expired || queue.should_preempt(&params) || params.over_budget();
+        if preempt {
+            percpu::current().need_resched.store(true, Ordering::Relaxed);
+        }
+        queue.len()
+    };
+    // Threads are waiting here while some CPU sleeps without a tick: wake
+    // it to steal one, as its own tick would have.
+    if waiting > 0 {
+        kick_tickless(cpu);
     }
 }
 
@@ -625,9 +661,42 @@ pub fn preempt_point() {
 ///
 /// `sti; hlt` is architecturally atomic, so an interrupt cannot arrive between
 /// enabling interrupts and halting and thereby be lost.
+///
+/// **Tickless idle.** A CPU other than the boot CPU that has nothing to run
+/// stops its timer before it halts. The boot CPU keeps ticking: it wakes
+/// sleepers whose deadlines pass (for every CPU) and drives the fallback
+/// clock. A sleeping CPU wakes for any interrupt: the reschedule IPI that
+/// [`enqueue`] sends when it queues a thread there, a device, or a busy CPU
+/// asking it to steal ([`kick_tickless`]). It restarts its timer first.
 pub fn idle_loop() -> ! {
     loop {
         preempt_point();
+        let cpu = this_cpu();
+        if cpu != 0 && TICKLESS.load(Ordering::Relaxed) && is_enabled() && percpu::is_ready() {
+            cpu::interrupts_disable();
+            let sched = scheduler(cpu);
+            // With interrupts off, nothing can be queued here unseen: a
+            // thread queued after this check comes with an IPI, which stays
+            // pending and ends the `hlt` at once.
+            let nothing = sched.queue.lock().len() == 0 && !percpu::current().need_resched.load(Ordering::Relaxed);
+            if nothing {
+                sched.tickless.store(true, Ordering::Release);
+                crate::arch::x86_64::apic::pause_timer();
+                // SAFETY: as below.
+                unsafe { cpu::enable_interrupts_and_halt() };
+                cpu::interrupts_disable();
+                sched.tickless.store(false, Ordering::Release);
+                crate::arch::x86_64::apic::resume_timer();
+                // Whatever woke us, look at the queues: ours, then others'.
+                percpu::current().need_resched.store(true, Ordering::Relaxed);
+                // SAFETY: the idle loop is interruptible and holds no locks.
+                unsafe { cpu::interrupts_enable() };
+                continue;
+            }
+            // SAFETY: the idle loop is interruptible and holds no locks.
+            unsafe { cpu::interrupts_enable() };
+            continue;
+        }
         // SAFETY: the idle loop is by definition an interruptible context, and
         // holds no locks.
         unsafe { cpu::enable_interrupts_and_halt() };

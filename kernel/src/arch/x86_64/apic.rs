@@ -319,11 +319,30 @@ unsafe fn start_timer(tick_hz: u32) {
     TICK_HZ.store(tick_hz, Ordering::Relaxed);
     // The counter runs at hz/16 after the divider.
     let count = ((hz / 16) / tick_hz as u64).max(1) as u32;
+    TIMER_COUNT.store(count, Ordering::Relaxed);
     // SAFETY: the APIC is enabled and the vector has a handler.
     unsafe {
         write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
         write(REG_LVT_TIMER, LVT_TIMER_PERIODIC | VECTOR_TIMER as u32);
         write(REG_TIMER_INIT, count);
+    }
+}
+
+/// The initial count [`start_timer`] programmed, for [`resume_timer`].
+static TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Stop this CPU's tick: a zero initial count stops the timer.
+pub fn pause_timer() {
+    // SAFETY: the local APIC is enabled on every CPU that runs the scheduler.
+    unsafe { write(REG_TIMER_INIT, 0) };
+}
+
+/// Restart this CPU's periodic tick after [`pause_timer`].
+pub fn resume_timer() {
+    let count = TIMER_COUNT.load(Ordering::Relaxed);
+    if count != 0 {
+        // SAFETY: as in `pause_timer`; LVT and divider are unchanged.
+        unsafe { write(REG_TIMER_INIT, count) };
     }
 }
 

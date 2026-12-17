@@ -296,11 +296,19 @@ Honesty about the boundary is part of the design document.
 * **Signatures.** The format has a signature record and the loader has the hook;
   CRC-32 integrity checking is implemented, Ed25519 verification is not.
 * **Persistent storage.** NodeFS, the copy-on-write design below, is
-  implemented and is what the disk holds (docs/FILESYSTEM.md). Snapshots
-  and a separate block-device process are not done yet.
+  implemented and is what the disk holds (docs/FILESYSTEM.md), snapshots
+  included. A separate block-device process is not done yet.
 * **Timers as objects.** `Timer` is in the object enum but has no
   syscalls; a `wait` or `futex_wait` with a deadline puts the thread on the
   clock's sleeper list, checked every tick, instead of arming a timer.
+* **Tickless idle, half of it.** An idle CPU other than the boot CPU stops
+  its 1 kHz tick and halts until an interrupt: the reschedule IPI that
+  queues a thread there, or a busy CPU's tick asking it to steal waiting
+  work. The boot CPU always ticks, because it services the sleeper list for
+  every CPU and drives the fallback clock. Stopping that one too needs a
+  timer armed for the earliest deadline. An idle 4-CPU guest under KVM uses
+  about a third of the host CPU it did. `nodeos.tickless=off` keeps every
+  tick running.
 
 ### The persistent filesystem, as designed
 

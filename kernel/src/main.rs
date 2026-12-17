@@ -115,6 +115,9 @@ pub extern "C" fn kmain(magic: u32, info: u64) -> ! {
         info!("module {:?}: {:#x}..{:#x} ({} KiB)", module.name, module.start, module.end, module.len() / 1024);
     }
 
+    if cmdline.contains("nodeos.tickless=off") {
+        sched::disable_tickless();
+    }
     if cmdline.contains("nodeos.x2apic") {
         arch::x86_64::apic::request_x2apic();
     }
