@@ -68,9 +68,21 @@ pub fn _log(level: Level, module: &str, args: fmt::Arguments<'_>) {
     }
     let mut console = CONSOLE.lock();
     let mut both = Both(&mut *console);
-    let _ = write!(both, "{}[{}]\x1b[0m \x1b[90m{}\x1b[0m: ", level.colour(), level.tag(), module);
+    let _ = write!(both, "{Stamp}{}[{}]\x1b[0m \x1b[90m{}\x1b[0m: ", level.colour(), level.tag(), module);
     let _ = both.write_fmt(args);
     let _ = both.write_str("\n");
+}
+
+/// Seconds since boot, dmesg style (`[   1.234] `), at the start of every
+/// log line, so a log reads as a timeline (`scripts/boot-chart.sh`). Zero
+/// until the clock is calibrated.
+pub struct Stamp;
+
+impl fmt::Display for Stamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = crate::time::now_ns() / 1_000_000;
+        write!(f, "\x1b[90m[{:>5}.{:03}]\x1b[0m ", ms / 1000, ms % 1000)
+    }
 }
 
 /// The serial port and the framebuffer console, written together.

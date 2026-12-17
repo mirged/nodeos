@@ -1435,7 +1435,7 @@ fn sys_object_signal(args: &Args) -> Result<i64, Error> {
 fn sys_debug_log(args: &Args, _frame: &TrapFrame) -> Result<i64, Error> {
     let process = current()?;
     let text = uaccess::read_str(args.a0, args.a1 as usize)?;
-    crate::kprintln!("\x1b[35m[{}]\x1b[0m {}", process.name(), text.trim_end());
+    crate::kprintln!("{}\x1b[35m[{}]\x1b[0m {}", crate::log::Stamp, process.name(), text.trim_end());
     Ok(text.len() as i64)
 }
 

@@ -79,9 +79,22 @@ pub unsafe fn set_tick_handler(handler: TickHandler) {
     unsafe { *core::ptr::addr_of_mut!(TICK_HANDLER) = Some(handler) };
 }
 
+/// Timer ticks on the boot CPU, which starts first and never goes offline:
+/// the one tick count every CPU agrees on (`time::now_ns` without an
+/// invariant TSC). The per-CPU counts start when each CPU does.
+static BOOT_CPU_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Ticks since the boot CPU's timer started, the same on every CPU.
+pub fn global_ticks() -> u64 {
+    BOOT_CPU_TICKS.load(Ordering::Relaxed)
+}
+
 fn timer_interrupt(frame: &mut TrapFrame) {
     let cpu_state = percpu::current();
     cpu_state.ticks.fetch_add(1, Ordering::Relaxed);
+    if cpu_state.cpu_id.load(Ordering::Relaxed) == 0 {
+        BOOT_CPU_TICKS.fetch_add(1, Ordering::Relaxed);
+    }
 
     // SAFETY: installed once during bring-up, read with interrupts disabled.
     let handler = unsafe { *core::ptr::addr_of!(TICK_HANDLER) };

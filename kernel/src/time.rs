@@ -147,7 +147,7 @@ pub fn now_ns() -> u64 {
     if !TSC_INVARIANT.load(Ordering::Relaxed) {
         // Fall back to the scheduler tick, which is driven by the APIC timer.
         if percpu::is_ready() {
-            return interrupt::ticks() * (NANOS_PER_SEC / interrupt::TICK_HZ as u64);
+            return interrupt::global_ticks() * (NANOS_PER_SEC / interrupt::TICK_HZ as u64);
         }
         return 0;
     }
