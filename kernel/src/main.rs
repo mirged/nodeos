@@ -146,7 +146,13 @@ pub extern "C" fn kmain(magic: u32, info: u64) -> ! {
     let boot_info = unsafe { boot_info.relocated(mm::layout::PHYSMAP_BASE) };
     // SAFETY: once, right after `mm::init`; nothing else uses the window.
     unsafe { drivers::fbcon::map() };
-    mm::selftest();
+    // `nodeos.selftest=off` skips the boot-time self-tests, which are most of
+    // the kernel's boot time (scripts/boot-chart.py). The test boots never
+    // pass it, so the tests still run on every `make test`.
+    let selftests = !boot_info.cmdline().is_some_and(|line| line.contains("nodeos.selftest=off"));
+    if selftests {
+        mm::selftest();
+    }
 
     // ---- Tasking -----------------------------------------------------------
     // SAFETY: the memory manager is up, so address spaces can be created.
@@ -164,9 +170,11 @@ pub extern "C" fn kmain(magic: u32, info: u64) -> ! {
     info!("timer: {} ticks observed ({} Hz configured)", after - before, arch::x86_64::interrupt::TICK_HZ);
     assert!(after > before, "scheduler tick is not advancing");
 
-    let _ = boot_info.cmdline();
-
-    selftest::run();
+    if selftests {
+        selftest::run();
+    } else {
+        info!("self-tests skipped (nodeos.selftest=off)");
+    }
 
     // ---- Syscalls and userspace ---------------------------------------------
     // SAFETY: interrupts are disabled and the GDT has the SYSCALL layout.

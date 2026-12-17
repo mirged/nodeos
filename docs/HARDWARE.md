@@ -124,6 +124,8 @@ QEMU is forgiving in ways laptops are not. What changed:
   against the TSC.
 * `nodeos.nosmp` boots one CPU, for a machine where starting the others
   hangs (the *safe mode* GRUB entry).
+* `nodeos.selftest=off` skips the kernel's boot-time self-tests, which are
+  most of its boot time. `make test` still runs them.
 
 ## What does not work yet
 
