@@ -97,7 +97,7 @@ QEMU_FLAGS   = -machine q35 -cpu $(QEMU_CPU) -smp $(QEMU_SMP) -m $(QEMU_MEM) \
 .PHONY: all build kernel tools user modules iso disk run run-hoi4 hoi4-disk run-hollywood run-vm test-vm debug sysroot lx lx-apps curl kirc mlcde gcc demo-video \
         test test-fs test-apps test-video test-cc test-edit test-audio test-shell test-desktop test-shell-parser test-fat-read test-terminal test-doom-libc test-lua test-linux test-gl \
         test-net test-curl test-kirc test-gcc \
-        test-shell-features test-editor test-nodefs stress test-stress \
+        test-shell-features test-editor test-nodefs test-snapshot stress test-stress \
         fmt clippy clean help
 
 # --- What you actually run --------------------------------------------------
@@ -445,6 +445,10 @@ test: $(ISO_TEST) $(DISK)
 test-fs: $(ISO) $(DISK)
 	@scripts/run-fs-test.sh
 
+# NodeFS snapshots: snapshot and roll back at the shell, check on the host.
+test-snapshot: tools $(ISO) $(DISK)
+	@scripts/run-snapshot-test.sh
+
 # The console apps (sysinfo, tree, bench) run from the shell.
 test-apps: $(ISO) $(DISK)
 	@scripts/run-apps-test.sh
@@ -630,6 +634,7 @@ help:
 	  '  make test-usb      Boot the USB stick under UEFI with USB input and two GPUs' \
 	  '  make run-usb       The same machine, interactively' \
 	  '  make test-fs       Filesystem I/O through the shell' \
+	  '  make test-snapshot NodeFS snapshot and rollback' \
 	  '  make test-apps     Run the console apps from the shell' \
 	  '  make test-cc       Compile and run a C program with cc' \
 	  '  make test-lua      Run Lua 5.4 and a C program built against musl' \

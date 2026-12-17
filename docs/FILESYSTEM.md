@@ -92,6 +92,42 @@ GCC tree, Doom and the videos: 400 files, 150 MB) takes 3 ms. In the guest
 each tree node is one virtio request. A disk with millions of files would want
 a free-space tree; this one does not yet.
 
+## Snapshots
+
+A snapshot is an old root kept in the superblock, which has room for 16 of
+them, each with a name of up to 24 bytes. Taking one costs a superblock
+write. After that, the live tree and the snapshot share every block until
+the live tree changes one.
+
+No reference counts are needed, because free space is derived rather than
+stored (above). The mount walk also walks every snapshot, so their blocks
+count as in use. A commit that retires a block a snapshot still reaches
+leaves it where it is. Deleting a snapshot recounts. **Rollback** makes a
+snapshot's root the live root, in one superblock write. The snapshot is
+kept, so a rollback can be repeated. Object ids are never reused across a
+rollback.
+
+A superblock with snapshots says version 2. Code that knows only version 1
+does not see the table and would free the snapshots' blocks, so it refuses
+the disk instead. A superblock without snapshots stays version 1. fsck
+counts in-use blocks as the union of all the trees, and checks that each
+snapshot still reads back.
+
+```text
+snapshot                 list them             (shell)
+snapshot NAME            take one
+snapshot -d NAME         forget one
+rollback NAME            make it the live disk again; later changes are lost
+
+tools/target/release/nodefs snapshot|snapshot-rm|rollback IMAGE [NAME]   (host)
+```
+
+The fs protocol carries this as `FS_SNAPSHOT`. Any client may use it: any
+client can already unlink every file, so snapshots grant nothing new.
+After a rollback, files a client still has open that the snapshot does not
+hold answer `NotFound`. `make test-snapshot` takes a snapshot, changes
+files and rolls back at the shell, then checks the disk from the host.
+
 ## Names
 
 Names are up to 255 bytes, any byte but `/` and NUL, stored as given and
@@ -106,9 +142,6 @@ to copying when the volume is FAT.
 
 ## What is not there yet
 
-* **Snapshots.** They fall out of copy-on-write: keep an old root and its
-  blocks stay alive. That needs reference counts on shared extents, which
-  nothing writes yet.
 * **Rebalancing.** Deletion removes empty nodes and collapses a one-child
   root, but never merges half-empty nodes. That costs blocks, not
   correctness.

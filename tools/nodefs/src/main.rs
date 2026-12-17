@@ -9,6 +9,9 @@
 //! nodefs mkdir IMAGE PATH...             make directories, and their parents
 //! nodefs rm    IMAGE PATH...             remove files (and trees, with -r)
 //! nodefs fsck  IMAGE                     check everything, data included
+//! nodefs snapshot IMAGE [NAME]           keep the image as it is (no NAME: list)
+//! nodefs snapshot-rm IMAGE NAME          forget a snapshot
+//! nodefs rollback IMAGE NAME             make a snapshot the live state again
 //! ```
 //!
 //! `put` replaces files that exist, and copies into DEST when DEST is a
@@ -77,7 +80,8 @@ fn main() -> ExitCode {
 }
 
 const USAGE: &str = "usage: nodefs mkfs IMAGE SIZE_MB [LABEL] | put IMAGE SOURCE... DEST | get IMAGE PATH HOST_PATH
-       | cat IMAGE PATH | ls IMAGE [PATH] | mkdir IMAGE PATH... | rm [-r] IMAGE PATH... | fsck IMAGE";
+       | cat IMAGE PATH | ls IMAGE [PATH] | mkdir IMAGE PATH... | rm [-r] IMAGE PATH... | fsck IMAGE
+       | snapshot IMAGE [NAME] | snapshot-rm IMAGE NAME | rollback IMAGE NAME";
 
 fn run(args: &[String]) -> Result<(), String> {
     let (command, rest) = args.split_first().ok_or(USAGE)?;
@@ -173,6 +177,29 @@ fn run(args: &[String]) -> Result<(), String> {
             } else {
                 Err(format!("{image}: {} problems", report.problems.len()))
             }
+        }
+        ("snapshot", [image]) => {
+            let fs = open(image)?;
+            for snapshot in fs.snapshots() {
+                println!("{}\tgeneration {}\t{}", snapshot.name, snapshot.generation, snapshot.created_ns / 1_000_000_000);
+            }
+            Ok(())
+        }
+        ("snapshot", [image, name]) => {
+            let mut fs = open(image)?;
+            fs.set_time(now_ns());
+            fs.snapshot(name).map_err(|e| format!("snapshot {name}: {e:?}"))?;
+            close(fs)
+        }
+        ("snapshot-rm", [image, name]) => {
+            let mut fs = open(image)?;
+            fs.delete_snapshot(name).map_err(|e| format!("snapshot-rm {name}: {e:?}"))?;
+            close(fs)
+        }
+        ("rollback", [image, name]) => {
+            let mut fs = open(image)?;
+            fs.rollback(name).map_err(|e| format!("rollback {name}: {e:?}"))?;
+            close(fs)
         }
         _ => Err(USAGE.to_string()),
     }

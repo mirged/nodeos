@@ -317,6 +317,35 @@ impl Volume {
         }
     }
 
+    /// `FS_SNAPSHOT`: one operation, and for `LIST` the listing.
+    pub fn snapshot(&mut self, op: u8, name: &str, now_ns: u64) -> Result<String, Error> {
+        use nodeos_abi::proto::fs_snapshot;
+        let Volume::Native(fs) = self else { return Err(Error::NotSupported) };
+        match op {
+            fs_snapshot::LIST => {
+                let mut out = String::new();
+                for snapshot in fs.snapshots() {
+                    out.push_str(&alloc::format!(
+                        "{} {} {}\n",
+                        snapshot.name,
+                        snapshot.generation,
+                        snapshot.created_ns / 1_000_000_000
+                    ));
+                }
+                Ok(out)
+            }
+            fs_snapshot::CREATE => {
+                fs.set_time(now_ns);
+                let result = fs.snapshot(name).map_err(from_nodefs);
+                fs.set_time(0);
+                result.map(|()| String::new())
+            }
+            fs_snapshot::DELETE => fs.delete_snapshot(name).map(|()| String::new()).map_err(from_nodefs),
+            fs_snapshot::ROLLBACK => fs.rollback(name).map(|()| String::new()).map_err(from_nodefs),
+            _ => Err(Error::InvalidArgument),
+        }
+    }
+
     /// Whether there are changes not yet durable.
     pub fn is_dirty(&self) -> bool {
         match self {

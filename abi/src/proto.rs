@@ -184,6 +184,26 @@ pub const FS_CONNECT: u32 = 0x3010;
 /// Sent (not a request) to a listener: one connection. Handle array: its
 /// endpoint.
 pub const FS_SOCKET_CONNECTION: u32 = 0x3011;
+/// Snapshots of the whole volume (NodeFS only; FAT answers `NotSupported`).
+/// Payload: one [`fs_snapshot`] operation byte, then a name for every
+/// operation but `LIST`. `LIST` replies with one line per snapshot, oldest
+/// first: `name generation seconds-since-epoch` (0 when unknown).
+/// `ROLLBACK` makes the named snapshot the live state, atomically; files
+/// the client has open that the snapshot does not hold answer `NotFound`
+/// from then on.
+pub const FS_SNAPSHOT: u32 = 0x3012;
+
+/// Operations of [`FS_SNAPSHOT`].
+pub mod fs_snapshot {
+    /// List the snapshots.
+    pub const LIST: u8 = 0;
+    /// Keep the volume as it is now, under a name.
+    pub const CREATE: u8 = 1;
+    /// Forget a snapshot.
+    pub const DELETE: u8 = 2;
+    /// Make a snapshot the live state again.
+    pub const ROLLBACK: u8 = 3;
+}
 
 /// Node kinds.
 pub mod fs_kind {

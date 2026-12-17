@@ -20,8 +20,20 @@ pub const BLOCK: usize = 4096;
 pub const SUPER_MAGIC: [u8; 8] = *b"NODEFS\0\x01";
 /// The first four bytes of a tree node.
 pub const NODE_MAGIC: [u8; 4] = *b"NDTN";
-/// Format version this code writes and understands.
+/// Format version this code writes when there are no snapshots.
 pub const VERSION: u32 = 1;
+/// Format version written when the superblock holds snapshots. Code that
+/// knows only version 1 would not see them, and would free their blocks, so
+/// it must refuse such a disk; it does, because it checks the version.
+pub const VERSION_SNAPSHOTS: u32 = 2;
+
+/// Snapshots a superblock can hold.
+pub const MAX_SNAPSHOTS: usize = 16;
+/// Longest snapshot name, in bytes.
+pub const MAX_SNAPSHOT_NAME: usize = 24;
+/// Where the snapshot table starts in the superblock, and the size of an entry.
+const SNAPSHOT_TABLE: usize = 128;
+const SNAPSHOT_ENTRY: usize = 64;
 
 /// Superblock slots: blocks 0 and 1.
 pub const SUPER_SLOTS: u64 = 2;
@@ -118,6 +130,61 @@ pub struct Super {
     pub created_ns: u64,
     /// A name, NUL-padded.
     pub label: [u8; 32],
+    /// Kept roots: earlier states of the whole tree, whose blocks stay in use.
+    pub snapshots: [Snapshot; MAX_SNAPSHOTS],
+}
+
+/// An entry in the superblock's snapshot table. `root_block` 0 is an empty
+/// slot (block 0 is a superblock, never a node).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The root node of the tree as it was.
+    pub root_block: u64,
+    /// That node's checksum.
+    pub root_crc: u32,
+    /// The commit generation it was taken at.
+    pub generation: u64,
+    /// When it was taken, in ns since the Unix epoch, or 0.
+    pub created_ns: u64,
+    /// The next object id at the time.
+    pub next_oid: u64,
+    /// A name, NUL-padded.
+    pub name: [u8; MAX_SNAPSHOT_NAME],
+}
+
+impl Snapshot {
+    /// Whether this slot holds a snapshot.
+    pub fn is_used(&self) -> bool {
+        self.root_block != 0
+    }
+
+    /// The name, without padding.
+    pub fn name(&self) -> &[u8] {
+        let end = self.name.iter().position(|b| *b == 0).unwrap_or(MAX_SNAPSHOT_NAME);
+        &self.name[..end]
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        out[0..8].copy_from_slice(&self.root_block.to_le_bytes());
+        out[8..12].copy_from_slice(&self.root_crc.to_le_bytes());
+        out[16..24].copy_from_slice(&self.generation.to_le_bytes());
+        out[24..32].copy_from_slice(&self.created_ns.to_le_bytes());
+        out[32..40].copy_from_slice(&self.next_oid.to_le_bytes());
+        out[40..64].copy_from_slice(&self.name);
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        let mut name = [0; MAX_SNAPSHOT_NAME];
+        name.copy_from_slice(&bytes[40..64]);
+        Self {
+            root_block: u64_at(bytes, 0),
+            root_crc: u32_at(bytes, 8),
+            generation: u64_at(bytes, 16),
+            created_ns: u64_at(bytes, 24),
+            next_oid: u64_at(bytes, 32),
+            name,
+        }
+    }
 }
 
 impl Super {
@@ -125,7 +192,8 @@ impl Super {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(BLOCK);
         out.extend_from_slice(&SUPER_MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
+        let version = if self.snapshots.iter().any(Snapshot::is_used) { VERSION_SNAPSHOTS } else { VERSION };
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&(BLOCK as u32).to_le_bytes());
         for value in [self.total_blocks, self.generation, self.root_block] {
             out.extend_from_slice(&value.to_le_bytes());
@@ -137,6 +205,10 @@ impl Super {
         }
         out.extend_from_slice(&self.label);
         out.resize(BLOCK - 4, 0);
+        for (index, snapshot) in self.snapshots.iter().enumerate() {
+            let at = SNAPSHOT_TABLE + index * SNAPSHOT_ENTRY;
+            snapshot.encode(&mut out[at..at + SNAPSHOT_ENTRY]);
+        }
         let crc = crc32c(&out);
         out.extend_from_slice(&crc.to_le_bytes());
         out
@@ -150,7 +222,8 @@ impl Super {
         if block.len() != BLOCK || block[..8] != SUPER_MAGIC {
             return None;
         }
-        if u32_at(block, 8) != VERSION || u32_at(block, 12) as usize != BLOCK {
+        let version = u32_at(block, 8);
+        if !(version == VERSION || version == VERSION_SNAPSHOTS) || u32_at(block, 12) as usize != BLOCK {
             return None;
         }
         if crc32c(&block[..BLOCK - 4]) != u32_at(block, BLOCK - 4) {
@@ -167,6 +240,10 @@ impl Super {
             used_blocks: u64_at(block, 56),
             created_ns: u64_at(block, 64),
             label,
+            snapshots: core::array::from_fn(|index| {
+                let at = SNAPSHOT_TABLE + index * SNAPSHOT_ENTRY;
+                Snapshot::decode(&block[at..at + SNAPSHOT_ENTRY])
+            }),
         })
     }
 }

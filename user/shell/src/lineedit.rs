@@ -20,6 +20,7 @@ const COMMANDS: &[&str] = &[
     "help", "pwd", "cd", "ls", "cat", "touch", "write", "append", "mkdir", "rm", "stat", "df",
     "fstest", "run", "echo", "clear", "about", "history", "source", "cp", "grep", "more", "uptime",
     "font", "mv", "head", "tail", "wc", "find", "rmdir", "export", "unset", "set", "env", "true", "false", "jobs", "kill",
+    "snapshot", "rollback",
 ];
 
 /// Read and edit one line, return it without the newline. Pushes non-empty

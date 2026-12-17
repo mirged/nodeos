@@ -53,6 +53,7 @@ fn remount(fs: NodeFs<Memory>) -> NodeFs<Memory> {
     NodeFs::mount(device).unwrap()
 }
 
+#[track_caller]
 fn assert_sound(fs: &mut NodeFs<Memory>) {
     let report = fs.check(true).unwrap();
     assert!(report.problems.is_empty(), "{:#?}", report.problems);
@@ -399,4 +400,156 @@ fn corruption_is_detected_not_returned() {
     let mut out = vec![0; 3 * BLOCK];
     assert_eq!(fs.read(stat.oid, 0, &mut out).unwrap_err(), Error::Corrupt);
     assert!(!fs.check(true).unwrap().problems.is_empty());
+}
+
+#[test]
+fn snapshots_keep_old_contents_and_roll_back() {
+    let mut fs = fresh(4096);
+    fs.create("/a", false).unwrap();
+    let a = fs.lookup("/a").unwrap().oid;
+    let old = pattern(1, 300_000);
+    fs.write(a, 0, &old).unwrap();
+    fs.create("/dir", true).unwrap();
+    fs.snapshot("before").unwrap();
+    assert_eq!(fs.snapshot("before"), Err(Error::AlreadyExists));
+    assert_sound(&mut fs);
+
+    // Change everything the snapshot holds.
+    let new = pattern(2, 200_000);
+    fs.truncate(a, 0).unwrap();
+    fs.write(a, 0, &new).unwrap();
+    fs.unlink("/dir").unwrap();
+    fs.create("/b", false).unwrap();
+    fs.commit().unwrap();
+    assert_sound(&mut fs);
+    // The snapshot's blocks were not reused by the new writes: churn some
+    // more, then roll back and read the old bytes.
+    for round in 0..5 {
+        let more = pattern(10 + round, 400_000);
+        fs.write(a, 0, &more).unwrap();
+        fs.commit().unwrap();
+    }
+    assert_sound(&mut fs);
+
+    let mut fs = remount(fs);
+    assert_eq!(fs.snapshots().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["before"]);
+    fs.rollback("before").unwrap();
+    assert_eq!(read_all(&mut fs, "/a"), old);
+    assert!(fs.lookup("/dir").is_ok());
+    assert_eq!(fs.lookup("/b").map(|_| ()), Err(Error::NotFound));
+    assert_sound(&mut fs);
+
+    // Roll back, change, roll back again: the snapshot is kept.
+    fs.write(a, 0, &pattern(3, 1000)).unwrap();
+    fs.rollback("before").unwrap();
+    assert_eq!(read_all(&mut fs, "/a"), old);
+    let mut fs = remount(fs);
+    assert_eq!(read_all(&mut fs, "/a"), old);
+    assert_sound(&mut fs);
+}
+
+#[test]
+fn deleting_a_snapshot_frees_what_only_it_held() {
+    let mut fs = fresh(2048);
+    fs.create("/f", false).unwrap();
+    let f = fs.lookup("/f").unwrap().oid;
+    fs.write(f, 0, &pattern(4, 1_000_000)).unwrap();
+    fs.commit().unwrap();
+    let (_, free_before) = fs.usage();
+    fs.snapshot("s").unwrap();
+    fs.unlink("/f").unwrap();
+    fs.commit().unwrap();
+    // The file's blocks are still held by the snapshot.
+    let (_, free_held) = fs.usage();
+    assert!(free_held <= free_before, "{free_held} > {free_before}");
+    assert_sound(&mut fs);
+    fs.delete_snapshot("s").unwrap();
+    let (_, free_after) = fs.usage();
+    assert!(free_after > free_held + 900_000, "{free_after} vs {free_held}");
+    assert_eq!(fs.delete_snapshot("s"), Err(Error::NotFound));
+    let mut fs = remount(fs);
+    assert!(fs.snapshots().is_empty());
+    assert_sound(&mut fs);
+}
+
+#[test]
+fn a_superblock_without_snapshots_stays_version_one() {
+    let mut fs = fresh(256);
+    fs.commit().unwrap();
+    let mut device = fs.into_device();
+    let mut block = vec![0u8; BLOCK];
+    for slot in 0..2 {
+        device.read(slot, &mut block).unwrap();
+        assert_eq!(u32::from_le_bytes(block[8..12].try_into().unwrap()), 1);
+    }
+    let mut fs = NodeFs::mount(device).unwrap();
+    fs.snapshot("x").unwrap();
+    fs.snapshot("y").unwrap();
+    let mut device = fs.into_device();
+    let mut versions = Vec::new();
+    for slot in 0..2 {
+        device.read(slot, &mut block).unwrap();
+        versions.push(u32::from_le_bytes(block[8..12].try_into().unwrap()));
+    }
+    assert_eq!(versions, [2, 2]);
+}
+
+#[test]
+fn many_snapshots_and_random_changes_stay_sound() {
+    let mut fs = fresh(8192);
+    let mut models: Vec<(String, BTreeMap<String, Vec<u8>>)> = Vec::new();
+    let mut live: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut seed = 99u64;
+    for step in 0..120u64 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let name = format!("/f{}", (seed >> 33) % 12);
+        match (seed >> 20) % 7 {
+            0 | 1 | 2 => {
+                let data = pattern(seed, ((seed >> 40) % 70_000) as usize);
+                if fs.lookup(&name).is_err() {
+                    fs.create(&name, false).unwrap();
+                }
+                let oid = fs.lookup(&name).unwrap().oid;
+                fs.truncate(oid, 0).unwrap();
+                fs.write(oid, 0, &data).unwrap();
+                live.insert(name, data);
+            }
+            3 => {
+                if live.remove(&name).is_some() {
+                    fs.unlink(&name).unwrap();
+                }
+            }
+            4 if models.len() < 6 => {
+                let snap = format!("s{step}");
+                fs.snapshot(&snap).unwrap();
+                models.push((snap, live.clone()));
+            }
+            5 if !models.is_empty() => {
+                let (snap, _) = models.remove(((seed >> 45) % models.len() as u64) as usize);
+                fs.delete_snapshot(&snap).unwrap();
+            }
+            6 if !models.is_empty() => {
+                let (snap, model) = models[((seed >> 45) % models.len() as u64) as usize].clone();
+                fs.rollback(&snap).unwrap();
+                live = model;
+            }
+            _ => {}
+        }
+        if step % 10 == 0 {
+            fs.commit().unwrap();
+            assert_sound(&mut fs);
+        }
+    }
+    for (name, data) in &live {
+        assert_eq!(&read_all(&mut fs, name), data, "{name}");
+    }
+    let mut fs = remount(fs);
+    assert_sound(&mut fs);
+    for (snap, model) in models.clone() {
+        fs.rollback(&snap).unwrap();
+        for (name, data) in &model {
+            assert_eq!(&read_all(&mut fs, name), data, "{snap} {name}");
+        }
+        assert_sound(&mut fs);
+    }
 }

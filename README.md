@@ -87,6 +87,7 @@ lists them all.
 ```sh
 make test         # headless kernel self-tests
 make test-fs      # filesystem I/O through the shell
+make test-snapshot # NodeFS snapshot and rollback at the shell, checked on the host
 make test-apps    # run the console apps from the shell
 make test-cc      # compile and run a C program
 make test-edit    # edit and save a file

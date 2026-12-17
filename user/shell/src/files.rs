@@ -249,6 +249,38 @@ fn stat(console: &Channel, files: &Channel, path: &str) {
     }
 }
 
+/// `snapshot` lists, `snapshot NAME` takes one, `snapshot -d NAME` forgets
+/// one; `rollback NAME` makes one the live filesystem again.
+fn snapshot(console: &Channel, files: &Channel, name: &str, args: &[String]) -> Result<(), Error> {
+    use proto::fs_snapshot;
+    let (op, target) = match (name, args) {
+        ("snapshot", []) => (fs_snapshot::LIST, ""),
+        ("snapshot", [flag, target]) if flag == "-d" => (fs_snapshot::DELETE, target.as_str()),
+        ("snapshot", [target]) => (fs_snapshot::CREATE, target.as_str()),
+        ("rollback", [target]) => (fs_snapshot::ROLLBACK, target.as_str()),
+        _ => return Err(Error::InvalidArgument),
+    };
+    let mut payload = Vec::with_capacity(1 + target.len());
+    payload.push(op);
+    payload.extend_from_slice(target.as_bytes());
+    let reply = call(files, Message::new(proto::FS_SNAPSHOT).with_payload(&payload))?;
+    match op {
+        fs_snapshot::LIST if reply.payload.is_empty() => write_text(console, "no snapshots\n"),
+        fs_snapshot::LIST => {
+            for line in core::str::from_utf8(&reply.payload).unwrap_or("").lines() {
+                let mut fields = line.split(' ');
+                let (Some(snap), Some(generation)) = (fields.next(), fields.next()) else { continue };
+                write_text(console, &format!("{snap:<24} generation {generation}\n"));
+            }
+        }
+        fs_snapshot::CREATE => write_text(console, &format!("snapshot {target} taken\n")),
+        fs_snapshot::DELETE => write_text(console, &format!("snapshot {target} deleted\n")),
+        _ => write_text(console, &format!("rolled back to {target}\n")),
+    }
+    println!("shell: {name} {target}: done");
+    Ok(())
+}
+
 fn df(console: &Channel, files: &Channel) {
     match call(files, Message::new(proto::FS_STATFS)) {
         Ok(reply) => {
@@ -679,6 +711,7 @@ pub fn command(
         "cat" => cat(console, files, &path(0)?),
         "stat" => stat(console, files, &path(0)?),
         "df" => df(console, files),
+        "snapshot" | "rollback" => snapshot(console, files, name, args)?,
         "fstest" => self_test(console, files),
         "mkdir" | "rm" => {
             let p = path(0)?;

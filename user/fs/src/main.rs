@@ -257,6 +257,7 @@ fn handle_request(service: &mut Service, client: usize, message: Message) {
         proto::FS_UNLINK => unlink(service, client, message),
         proto::FS_STATFS => statfs(service, client, message),
         proto::FS_RENAME => rename(service, client, message),
+        proto::FS_SNAPSHOT => snapshot(service, client, message),
         proto::FS_BIND => bind(service, client, message),
         proto::FS_CONNECT => connect(service, client, message),
         proto::FS_SYNC => {
@@ -518,6 +519,28 @@ fn statfs(service: &mut Service, client: usize, message: Message) {
         kind,
     });
     succeed(service, client, &message, Message::new(proto::reply_kind(proto::FS_STATFS)).with_payload(stat.bytes()));
+}
+
+/// `FS_SNAPSHOT`. Any client may ask: a client can already unlink every
+/// file, so taking or restoring a snapshot gives it no authority it lacks.
+fn snapshot(service: &mut Service, client: usize, message: Message) {
+    let Some((&op, name)) = message.payload.split_first() else {
+        return fail(service, client, &message, Error::InvalidArgument);
+    };
+    let Ok(name) = core::str::from_utf8(name) else {
+        return fail(service, client, &message, Error::InvalidArgument);
+    };
+    // The wall clock, for the snapshot's date; 0 ("unknown") if unreadable.
+    // SAFETY: no arguments.
+    let now = libnode::sys::status(unsafe { libnode::sys::syscall0(libnode::abi::Syscall::ClockRealtime) }).unwrap_or(0);
+    match service.volume.snapshot(op, name.trim(), now as u64) {
+        Ok(listing) => {
+            println!("fs: snapshot operation {op} {name}: done");
+            let reply = Message::new(proto::reply_kind(proto::FS_SNAPSHOT)).with_payload(listing.as_bytes());
+            succeed(service, client, &message, reply)
+        }
+        Err(error) => fail(service, client, &message, error),
+    }
 }
 
 fn rename(service: &mut Service, client: usize, message: Message) {

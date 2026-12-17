@@ -133,6 +133,17 @@ const DIRTY_LIMIT: usize = 8 * 1024 * 1024;
 /// the buffer inside the allocation sizes a small runtime heap recycles.
 const WRITE_CHUNK: usize = 16;
 
+/// A snapshot, as [`NodeFs::snapshots`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    /// Its name.
+    pub name: String,
+    /// The commit generation it was taken at.
+    pub generation: u64,
+    /// When it was taken, in ns since the Unix epoch, or 0.
+    pub created_ns: u64,
+}
+
 /// A mounted filesystem.
 pub struct NodeFs<D: BlockDevice> {
     device: D,
@@ -140,6 +151,9 @@ pub struct NodeFs<D: BlockDevice> {
     superblock: Super,
     /// Which blocks are in use.
     space: Space,
+    /// Which blocks a snapshot reaches: never freed while it exists, so a
+    /// change to the live tree that retires one leaves it where it is.
+    pinned: Space,
     /// Blocks the pending commit no longer needs but the committed state
     /// still does: freed once the commit's superblock is durable.
     retired: Vec<u64>,
@@ -176,6 +190,7 @@ impl<D: BlockDevice> NodeFs<D> {
             used_blocks: 0,
             created_ns: now_ns,
             label: name,
+            snapshots: Default::default(),
         };
         let mut fs = Self::with(device, Tree::new(), superblock, now_ns);
         let root = Inode { kind: object::DIRECTORY, size: 0, modified_ns: now_ns, created_ns: now_ns, parent: ROOT_OID };
@@ -224,6 +239,7 @@ impl<D: BlockDevice> NodeFs<D> {
             tree,
             superblock,
             space: Space::new(superblock.total_blocks),
+            pinned: Space::new(superblock.total_blocks),
             retired: Vec::new(),
             dirty: BTreeMap::new(),
             changed: false,
@@ -234,27 +250,26 @@ impl<D: BlockDevice> NodeFs<D> {
         fs
     }
 
-    /// Mark every block the committed tree reaches as in use.
+    /// Mark every block the committed tree and every snapshot reach as in
+    /// use, from scratch. Only with nothing waiting to be committed.
     fn rebuild_allocation(&mut self) -> Result<(), Error> {
-        let mut blocks: Vec<(u64, u64)> = Vec::new();
         let total = self.superblock.total_blocks;
-        self.tree.walk(&mut self.device, &mut |visit| {
-            match visit {
-                Visit::Node(block) => blocks.push((block, 1)),
-                Visit::Item(key, value) if key.kind == kind::EXTENT => {
-                    let extent = Extent::decode(value).ok_or(Error::Corrupt)?;
-                    blocks.push((extent.block, extent.len()));
-                }
-                Visit::Item(..) => {}
-            }
-            Ok(())
-        })?;
-        for (start, count) in blocks {
-            if start < format::SUPER_SLOTS || start.checked_add(count).is_none_or(|end| end > total) {
-                return Err(Error::Corrupt);
-            }
-            self.space.mark(start, count);
+        let mut space = Space::new(total);
+        let mut pinned = Space::new(total);
+        space.mark(0, format::SUPER_SLOTS);
+        for (start, count) in tree_blocks(&mut self.device, &mut self.tree, total)? {
+            space.mark(start, count);
         }
+        for snapshot in self.superblock.snapshots.iter().filter(|snapshot| snapshot.is_used()) {
+            let mut tree = Tree::open(Pointer { block: snapshot.root_block, crc: snapshot.root_crc }, snapshot.generation);
+            for (start, count) in tree_blocks(&mut self.device, &mut tree, total)? {
+                space.mark(start, count);
+                pinned.mark(start, count);
+            }
+        }
+        space.cursor = self.space.cursor;
+        self.space = space;
+        self.pinned = pinned;
         self.tree.shrink();
         Ok(())
     }
@@ -300,6 +315,111 @@ impl<D: BlockDevice> NodeFs<D> {
     }
 
     // -----------------------------------------------------------------------
+    // Snapshots
+    // -----------------------------------------------------------------------
+
+    /// The snapshots, oldest first.
+    pub fn snapshots(&self) -> Vec<SnapshotInfo> {
+        let mut list: Vec<SnapshotInfo> = self
+            .superblock
+            .snapshots
+            .iter()
+            .filter(|snapshot| snapshot.is_used())
+            .map(|snapshot| SnapshotInfo {
+                name: String::from_utf8_lossy(snapshot.name()).into_owned(),
+                generation: snapshot.generation,
+                created_ns: snapshot.created_ns,
+            })
+            .collect();
+        list.sort_by_key(|snapshot| snapshot.generation);
+        list
+    }
+
+    fn snapshot_slot(&self, name: &str) -> Option<usize> {
+        self.superblock.snapshots.iter().position(|snapshot| snapshot.is_used() && snapshot.name() == name.as_bytes())
+    }
+
+    /// Keep the filesystem as it is now under `name`: commit, then record
+    /// the root in the superblock. It costs one superblock write; blocks
+    /// are shared until the live tree changes them.
+    pub fn snapshot(&mut self, name: &str) -> Result<(), Error> {
+        if name.is_empty() || name.len() > format::MAX_SNAPSHOT_NAME || name.bytes().any(|b| b == 0 || b == b'/') {
+            return Err(Error::InvalidName);
+        }
+        if self.snapshot_slot(name).is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let slot = self.superblock.snapshots.iter().position(|snapshot| !snapshot.is_used()).ok_or(Error::NoSpace)?;
+        self.commit()?;
+        let mut stored = [0u8; format::MAX_SNAPSHOT_NAME];
+        stored[..name.len()].copy_from_slice(name.as_bytes());
+        let snapshot = format::Snapshot {
+            root_block: self.superblock.root_block,
+            root_crc: self.superblock.root_crc,
+            generation: self.superblock.generation,
+            created_ns: self.now_ns,
+            next_oid: self.superblock.next_oid,
+            name: stored,
+        };
+        self.superblock.snapshots[slot] = snapshot;
+        let result = self.commit_superblock();
+        if result.is_err() {
+            self.superblock.snapshots[slot] = format::Snapshot::default();
+            return result;
+        }
+        // Everything the live tree uses now, the snapshot uses too.
+        self.rebuild_allocation()
+    }
+
+    /// Forget a snapshot. Blocks only it reached are free afterwards.
+    pub fn delete_snapshot(&mut self, name: &str) -> Result<(), Error> {
+        let slot = self.snapshot_slot(name).ok_or(Error::NotFound)?;
+        self.commit()?;
+        let kept = self.superblock.snapshots[slot];
+        self.superblock.snapshots[slot] = format::Snapshot::default();
+        // Recounted before the superblock is written, so that it records the
+        // right number of blocks in use. Nothing allocates before the commit
+        // is durable, so no freed block can be written over too early.
+        self.rebuild_allocation()?;
+        if let Err(error) = self.commit_superblock() {
+            self.superblock.snapshots[slot] = kept;
+            self.rebuild_allocation()?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Make a snapshot the live filesystem again. Changes since it was taken
+    /// are gone, unless another snapshot holds them; the snapshot itself is
+    /// kept, so rolling back is repeatable. Atomic: one superblock write.
+    pub fn rollback(&mut self, name: &str) -> Result<(), Error> {
+        let slot = self.snapshot_slot(name).ok_or(Error::NotFound)?;
+        self.commit()?;
+        let snapshot = self.superblock.snapshots[slot];
+        let previous = (core::mem::replace(
+            &mut self.tree,
+            Tree::open(Pointer { block: snapshot.root_block, crc: snapshot.root_crc }, self.superblock.generation),
+        ), self.superblock);
+        // Object ids are never reused, even ones only the abandoned state had.
+        self.superblock.next_oid = self.superblock.next_oid.max(snapshot.next_oid);
+        // As in `delete_snapshot`: recount first, then commit.
+        self.rebuild_allocation()?;
+        if let Err(error) = self.commit_superblock() {
+            self.tree = previous.0;
+            self.superblock = previous.1;
+            self.rebuild_allocation()?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Commit with nothing changed but the superblock's own fields.
+    fn commit_superblock(&mut self) -> Result<(), Error> {
+        self.changed = true;
+        self.commit()
+    }
+
+    // -----------------------------------------------------------------------
     // Commit
     // -----------------------------------------------------------------------
 
@@ -333,6 +453,9 @@ impl<D: BlockDevice> NodeFs<D> {
         self.retired.extend(retired);
 
         self.device.flush()?;
+        // Retired blocks a snapshot still reaches stay in use.
+        let pinned = &self.pinned;
+        self.retired.retain(|block| !pinned.is_used(*block));
         let used = self.space.used();
         let mut next = self.superblock;
         next.generation = generation;
@@ -878,8 +1001,30 @@ impl<D: BlockDevice> NodeFs<D> {
                 report.problems.push(alloc::format!("block {start} is used twice"));
             }
             last_end = last_end.max(start + count);
-            report.used_blocks += count;
         }
+        // Snapshots share blocks with the live tree and with each other; what
+        // is in use is the union. Each snapshot's tree must still read back.
+        let mut union = Space::new(total);
+        for (start, count) in &blocks {
+            if start.checked_add(*count).is_some_and(|end| end <= total) {
+                union.mark(*start, *count);
+            }
+        }
+        for snapshot in self.superblock.snapshots.iter().filter(|snapshot| snapshot.is_used()) {
+            let mut tree = Tree::open(Pointer { block: snapshot.root_block, crc: snapshot.root_crc }, snapshot.generation);
+            match tree_blocks(&mut self.device, &mut tree, total) {
+                Ok(list) => {
+                    for (start, count) in list {
+                        union.mark(start, count);
+                    }
+                }
+                Err(error) => report.problems.push(alloc::format!(
+                    "snapshot {} is unreadable: {error:?}",
+                    String::from_utf8_lossy(snapshot.name())
+                )),
+            }
+        }
+        report.used_blocks = union.used();
 
         // Names and objects.
         for (oid, inode) in &inodes {
@@ -1016,6 +1161,29 @@ impl Space {
         }
         Err(Error::NoSpace)
     }
+}
+
+/// Every block a tree reaches: its nodes and its file extents, each checked
+/// to lie inside the device.
+fn tree_blocks(device: &mut dyn BlockDevice, tree: &mut Tree, total: u64) -> Result<Vec<(u64, u64)>, Error> {
+    let mut blocks: Vec<(u64, u64)> = Vec::new();
+    tree.walk(device, &mut |visit| {
+        match visit {
+            Visit::Node(block) => blocks.push((block, 1)),
+            Visit::Item(key, value) if key.kind == kind::EXTENT => {
+                let extent = Extent::decode(value).ok_or(Error::Corrupt)?;
+                blocks.push((extent.block, extent.len()));
+            }
+            Visit::Item(..) => {}
+        }
+        Ok(())
+    })?;
+    for (start, count) in &blocks {
+        if *start < format::SUPER_SLOTS || start.checked_add(*count).is_none_or(|end| end > total) {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(blocks)
 }
 
 /// Whether `name` can be stored as one path component.
