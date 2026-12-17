@@ -41,6 +41,9 @@ const TICK_NS: u64 = 1_000_000;
 /// Largest receive the service will assemble in one reply.
 const MAX_RECV: usize = 32 * 1024;
 
+/// Largest request accepted: a send of up to 32 KiB and its header.
+const MAX_REQUEST: usize = 32 * 1024 + 64;
+
 /// Most requests parked at once, across all clients.
 const MAX_PENDING: usize = 32;
 
@@ -108,6 +111,7 @@ struct Pending {
 
 /// What a parked request is waiting for.
 enum Op {
+    Accept(net::Id),
     Connect(net::Id),
     Receive { socket: net::Id, max: usize },
     Poll(Vec<(net::Id, u8)>),
@@ -165,7 +169,10 @@ fn serve(mut stack: Stack, bootstrap: Channel) -> i32 {
 
         let client = index - 1;
         let id = clients[client].id;
-        let message = match clients[client].channel.try_receive() {
+        // Sends carry their data: liblx and httpd send up to 16 KiB at a
+        // time, four times the default capacity. A message too big for the
+        // buffer fails with NoSpace, which used to drop the client.
+        let message = match clients[client].channel.receive_with(MAX_REQUEST, 4, true) {
             Ok(message) => message,
             Err(Error::ShouldWait) => continue,
             Err(Error::PeerClosed) => {
@@ -365,6 +372,29 @@ fn answer(stack: &mut Stack, buffer: &mut [u8], request: &Message) -> Answer {
                 None => Answer::Later(Op::Poll(entries), timeout_ms),
             }
         }
+        net::NET_SOCKET_LISTEN => {
+            let Some(id) = decode_id(payload) else {
+                return Answer::Reject(Error::InvalidArgument);
+            };
+            let backlog = payload.get(4).copied().unwrap_or(1) as usize;
+            let outcome = if stack.listen(id, backlog) { status::OK } else { status::REFUSED };
+            Answer::Reply(status_message(net::NET_SOCKET_LISTEN, outcome))
+        }
+        net::NET_SOCKET_ACCEPT => {
+            let Some(id) = decode_id(payload) else {
+                return Answer::Reject(Error::InvalidArgument);
+            };
+            if payload.len() < 8 {
+                return Answer::Reject(Error::InvalidArgument);
+            }
+            let timeout_ms = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            match stack.accept(id) {
+                Some((new, peer, port)) => {
+                    Answer::Reply(Message::new(net::NET_SOCKET_ACCEPT).with_payload(&net::encode_accept(new, peer, port)))
+                }
+                None => Answer::Later(Op::Accept(id), timeout_ms),
+            }
+        }
         net::NET_SOCKET_CLOSE => {
             let Some(id) = decode_id(payload) else {
                 return Answer::Reject(Error::InvalidArgument);
@@ -449,6 +479,9 @@ fn complete_pending(
 
 fn try_complete(stack: &mut Stack, op: &Op, buffer: &mut [u8]) -> Option<Message> {
     match op {
+        Op::Accept(id) => stack
+            .accept(*id)
+            .map(|(new, peer, port)| Message::new(net::NET_SOCKET_ACCEPT).with_payload(&net::encode_accept(new, peer, port))),
         Op::Connect(id) => match stack.connecting(*id) {
             Connecting::Pending => None,
             Connecting::Established => Some(status_message(net::NET_SOCKET_CONNECT, status::OK)),
@@ -472,6 +505,7 @@ fn try_complete(stack: &mut Stack, op: &Op, buffer: &mut [u8]) -> Option<Message
 
 fn timeout_reply(op: &Op) -> Message {
     match op {
+        Op::Accept(_) => status_message(net::NET_SOCKET_ACCEPT, status::AGAIN),
         Op::Connect(_) => status_message(net::NET_SOCKET_CONNECT, status::TIMEOUT),
         Op::Receive { .. } => status_message(net::NET_SOCKET_RECV, status::AGAIN),
         Op::Poll(entries) => Message::new(net::NET_SOCKET_POLL).with_payload(&vec![0u8; entries.len()]),

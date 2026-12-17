@@ -79,7 +79,7 @@ volume, repeat and colour themes (`H` while playing lists the keys). The disk
 ships with a homebrew demo generated at build time; add your own with
 `user/video/tools/encode.sh` (see `videos/README.md`). Other commands include
 `sysinfo`, `tree`, `bench`, `top` (CPU use per CPU and per process) and
-`prof` (a sampling profiler; `scripts/prof-report.py` names the hot
+`httpd` (serves these docs over HTTP), `prof` (a sampling profiler; `scripts/prof-report.py` names the hot
 functions from the serial log), and the disk's layout is in
 [`docs/LAYOUT.md`](docs/LAYOUT.md). Every other target is a debug or CI check; `make help`
 lists them all.
@@ -88,6 +88,7 @@ lists them all.
 make test         # headless kernel self-tests
 make test-fs      # filesystem I/O through the shell
 make test-snapshot # NodeFS snapshot and rollback at the shell, checked on the host
+make test-httpd   # listening sockets: httpd and a Linux server, fetched from the host
 make test-apps    # run the console apps from the shell
 make test-cc      # compile and run a C program
 make test-edit    # edit and save a file

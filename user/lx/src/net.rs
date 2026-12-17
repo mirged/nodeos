@@ -166,6 +166,8 @@ pub struct Socket {
     pub connected: bool,
     /// Set by `shutdown(SHUT_WR)`.
     pub write_shut: bool,
+    /// Set by `listen(2)`.
+    pub listening: bool,
 }
 
 /// Open a socket and return the descriptor for it, or `-errno`.
@@ -217,6 +219,7 @@ fn open_socket(service_kind: u8, domain: i32, kind: i32, flags: i32) -> i64 {
         peer: None,
         connected: false,
         write_shut: false,
+        listening: false,
     };
     crate::fs::install_socket(socket)
 }
@@ -323,6 +326,86 @@ pub fn connect(socket: &mut Socket, address: Address) -> i64 {
         }
         net::status::TIMEOUT => -ETIMEDOUT,
         _ => -EIO,
+    }
+}
+
+/// `bind(2)` to a port. The service fixes a socket's port when it is opened,
+/// so binding to a particular one opens a replacement socket with that port
+/// and closes the first. Port 0 ("any") keeps the one it has.
+pub fn bind(socket: &mut Socket, port: u16) -> i64 {
+    if port == 0 {
+        return 0;
+    }
+    if socket.connected {
+        return -EINVAL;
+    }
+    let mut request = [0u8; 3];
+    request[0] = if socket.kind == SOCK_STREAM { net::socket_kind::TCP } else { net::socket_kind::UDP };
+    request[1..3].copy_from_slice(&port.to_le_bytes());
+    let mut reply = [0u8; 8];
+    let id = match crate::fs::call(channel(), net::NET_SOCKET_OPEN, &[&request], &mut reply) {
+        Ok(4) => u32::from_le_bytes([reply[0], reply[1], reply[2], reply[3]]),
+        Ok(_) => return -EIO,
+        Err(errno) => return -errno,
+    };
+    close(socket);
+    socket.id = id;
+    0
+}
+
+/// `listen(2)`: accept connections on the port the socket was bound to.
+pub fn listen(socket: &mut Socket, backlog: i32) -> i64 {
+    if socket.kind != SOCK_STREAM {
+        return -EOPNOTSUPP;
+    }
+    if socket.listening {
+        return 0;
+    }
+    let mut request = [0u8; 5];
+    request[..4].copy_from_slice(&socket.id.to_le_bytes());
+    request[4] = backlog.clamp(1, 255) as u8;
+    let mut reply = [0u8; 8];
+    match crate::fs::call(channel(), net::NET_SOCKET_LISTEN, &[&request], &mut reply) {
+        Ok(1) if reply[0] == net::status::OK => {
+            socket.listening = true;
+            0
+        }
+        // Another socket already listens on the port.
+        Ok(1) => -EADDRINUSE,
+        Ok(_) => -EIO,
+        Err(errno) => -errno,
+    }
+}
+
+/// `accept(2)`: the next connection on a listening socket, as a new socket
+/// with `flags` (`O_NONBLOCK`), and the peer's address. Waits unless the
+/// listening socket is non-blocking.
+pub fn accept(socket: &Socket, flags: i32) -> Result<(Socket, Address), i64> {
+    if !socket.listening {
+        return Err(EINVAL);
+    }
+    let timeout = if socket.flags & O_NONBLOCK != 0 { 0 } else { WAIT_FOREVER };
+    let mut request = [0u8; 8];
+    request[..4].copy_from_slice(&socket.id.to_le_bytes());
+    request[4..8].copy_from_slice(&timeout.to_le_bytes());
+    let mut reply = [0u8; 16];
+    let len = crate::fs::call(channel(), net::NET_SOCKET_ACCEPT, &[&request], &mut reply)?;
+    match net::decode_accept(&reply[..len]) {
+        Ok(Some((id, address, port))) => Ok((
+            Socket {
+                id,
+                domain: socket.domain,
+                kind: SOCK_STREAM,
+                flags: flags & O_NONBLOCK,
+                peer: Some((address, port)),
+                connected: true,
+                write_shut: false,
+                listening: false,
+            },
+            Address { address, port },
+        )),
+        Ok(None) => Err(EAGAIN),
+        Err(_) => Err(EIO),
     }
 }
 

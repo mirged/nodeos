@@ -6,7 +6,8 @@
 #   LOG       serial log path
 #   PORT      monitor TCP port; give each test its own so they can run at once
 # and optionally ISO, DISK, MEMORY, ACCEL (a list of options), AUDIODEV,
-# BOOTWAIT and MONITOR_DELAY.
+# BOOTWAIT, MONITOR_DELAY and HOSTFWD (QEMU's hostfwd= value, e.g.
+# tcp:127.0.0.1:8080-:80, to reach a server in the guest).
 
 ISO="${ISO:-${ROOT}/build/nodeos.iso}"
 DISK="${DISK:-${ROOT}/build/disk.img}"
@@ -30,7 +31,7 @@ boot_guest() {
         -machine q35 -cpu "${CPU:-max}" -smp "${SMP:-4}" -m "${MEMORY}" -boot d -no-reboot \
         -cdrom "${ISO}" -serial "file:${LOG}" -display "${QEMU_DISPLAY:-none}" \
         -audiodev "${AUDIODEV}" -device AC97,audiodev=snd0 \
-        -netdev user,id=net0 -device e1000,netdev=net0 \
+        -netdev "user,id=net0${HOSTFWD:+,hostfwd=${HOSTFWD}}" -device e1000,netdev=net0 \
         -drive file="${DISK}",if=virtio,format=raw \
         -monitor tcp:127.0.0.1:${PORT},server,nowait >/dev/null 2>&1 &
     QEMU_PID=$!

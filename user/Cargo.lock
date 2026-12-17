@@ -148,6 +148,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "httpd"
+version = "0.1.0"
+dependencies = [
+ "libnode",
+ "net",
+]
+
+[[package]]
 name = "init"
 version = "0.1.0"
 dependencies = [

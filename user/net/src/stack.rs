@@ -263,7 +263,17 @@ struct Slot {
     handle: SocketHandle,
     /// Set once `close` was asked for: the FIN still has to finish.
     closing: bool,
+    /// The local port asked for at open (TCP connects use an ephemeral one).
+    port: u16,
+    /// For a listening TCP socket, the smoltcp sockets waiting on its port.
+    /// smoltcp listens with one socket per connection it will accept, so
+    /// the backlog is that many sockets; one that connects is handed out by
+    /// [`Stack::accept`] and replaced.
+    backlog: Option<Vec<SocketHandle>>,
 }
+
+/// Most connections a listening socket holds before `accept` takes them.
+pub const MAX_BACKLOG: usize = 8;
 
 /// A socket as the protocol names it: one past its slot index.
 pub type Id = u32;
@@ -448,8 +458,78 @@ impl Stack {
                 self.sockets.add(socket)
             }
         };
-        self.slots[free] = Some(Slot { kind, handle, closing: false });
+        self.slots[free] = Some(Slot { kind, handle, closing: false, port, backlog: None });
         Some(free as Id + 1)
+    }
+
+    fn listening_socket(&mut self, port: u16) -> Option<SocketHandle> {
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+        );
+        socket.listen(IpListenEndpoint { addr: None, port }).ok()?;
+        Some(self.sockets.add(socket))
+    }
+
+    /// Make a TCP socket accept connections on the port it was opened with.
+    /// The port is shared with nobody: a second listener on it is refused.
+    pub fn listen(&mut self, id: Id, backlog: usize) -> bool {
+        let Some(Kind::Tcp) = self.kind_of(id) else { return false };
+        let Some(port) = self.slot(id).map(|slot| slot.port) else { return false };
+        let taken = self.slots.iter().flatten().any(|slot| slot.backlog.is_some() && slot.port == port);
+        if taken || self.slot(id).is_some_and(|slot| slot.backlog.is_some()) {
+            return false;
+        }
+        let mut waiting = Vec::new();
+        for _ in 0..backlog.clamp(1, MAX_BACKLOG) {
+            match self.listening_socket(port) {
+                Some(handle) => waiting.push(handle),
+                None => break,
+            }
+        }
+        if waiting.is_empty() {
+            return false;
+        }
+        if let Some(slot) = self.slot(id) {
+            slot.backlog = Some(waiting);
+        }
+        true
+    }
+
+    /// Whether a listening socket has a connection for `accept`.
+    fn has_connection(&mut self, id: Id) -> bool {
+        let Some(backlog) = self.slot(id).and_then(|slot| slot.backlog.clone()) else { return false };
+        backlog.iter().any(|handle| Self::connected(self.sockets.get_mut::<tcp::Socket>(*handle).state()))
+    }
+
+    fn connected(state: tcp::State) -> bool {
+        // A peer that connected, sent and closed before `accept` still gave
+        // us a connection, with data and an end of file to read.
+        matches!(state, tcp::State::Established | tcp::State::CloseWait)
+    }
+
+    /// Take a connection from a listening socket: its new socket id and the
+    /// peer. `None` if none has arrived, or there is no free id for one.
+    pub fn accept(&mut self, id: Id) -> Option<(Id, [u8; 4], u16)> {
+        let port = self.slot(id)?.port;
+        let backlog = self.slot(id)?.backlog.clone()?;
+        let index = backlog
+            .iter()
+            .position(|handle| Self::connected(self.sockets.get_mut::<tcp::Socket>(*handle).state()))?;
+        let free = self.slots.iter().position(Option::is_none)?;
+        let handle = backlog[index];
+        let replacement = self.listening_socket(port)?;
+        if let Some(Some(slot)) = self.slots.get_mut((id - 1) as usize) {
+            if let Some(waiting) = slot.backlog.as_mut() {
+                waiting[index] = replacement;
+            }
+        }
+        let (peer, peer_port) = match self.sockets.get_mut::<tcp::Socket>(handle).remote_endpoint() {
+            Some(IpEndpoint { addr: IpAddress::Ipv4(address), port }) => (address.0, port),
+            _ => ([0; 4], 0),
+        };
+        self.slots[free] = Some(Slot { kind: Kind::Tcp, handle, closing: false, port, backlog: None });
+        Some((free as Id + 1, peer, peer_port))
     }
 
     /// Start a TCP connection, or accept a UDP peer (which needs no handshake).
@@ -572,6 +652,10 @@ impl Stack {
         let Some(kind) = self.kind_of(id) else { return crate::ready::CLOSED };
         let Some(slot) = self.slot(id) else { return crate::ready::CLOSED };
         let handle = slot.handle;
+        if self.slot(id).is_some_and(|slot| slot.backlog.is_some()) {
+            // A listener is readable when `accept` would not wait.
+            return if self.has_connection(id) { crate::ready::READ } else { 0 };
+        }
         match kind {
             Kind::Tcp => {
                 let socket = self.sockets.get_mut::<tcp::Socket>(handle);
@@ -608,6 +692,13 @@ impl Stack {
         let Some(slot) = self.slot(id) else { return };
         let handle = slot.handle;
         slot.closing = true;
+        if let Some(waiting) = slot.backlog.take() {
+            // Connections nobody accepted are reset, not left half-open.
+            for pending in waiting {
+                self.sockets.get_mut::<tcp::Socket>(pending).abort();
+                self.sockets.remove(pending);
+            }
+        }
         match kind {
             Kind::Tcp => self.sockets.get_mut::<tcp::Socket>(handle).close(),
             Kind::Udp => {
@@ -638,6 +729,11 @@ impl Stack {
         use crate::socket_state;
         match kind {
             Kind::Tcp => {
+                let listening = self.slot(id).is_some_and(|slot| slot.backlog.is_some());
+                let port = self.slot(id).map_or(0, |slot| slot.port);
+                if listening {
+                    return Some((socket_state::LISTENING, port, [0; 4], 0));
+                }
                 let socket = self.sockets.get_mut::<tcp::Socket>(handle);
                 let state = match socket.state() {
                     tcp::State::Closed | tcp::State::TimeWait => socket_state::CLOSED,

@@ -60,6 +60,13 @@ pub const NET_SOCKET_CLOSE: u32 = 0x4E45_0016;
 pub const NET_SOCKET_SHUTDOWN: u32 = 0x4E45_0017;
 /// Ask about a socket's state, local port and peer.
 pub const NET_SOCKET_INFO: u32 = 0x4E45_0018;
+/// Accept connections on a TCP socket's port. `id: u32`, `backlog: u8`;
+/// replies with a status. Another listener on the port is `REFUSED`.
+pub const NET_SOCKET_LISTEN: u32 = 0x4E45_0019;
+/// Take a connection from a listening socket. `id: u32`, `timeout: u32`;
+/// replies with a status, then the new socket's `id: u32`, the peer's
+/// address (4 bytes) and `port: u16`. Blocks like a receive.
+pub const NET_SOCKET_ACCEPT: u32 = 0x4E45_001A;
 
 /// Socket kinds a client may open.
 pub mod socket_kind {
@@ -114,6 +121,8 @@ pub mod socket_state {
     pub const ESTABLISHED: u8 = 2;
     /// One side has started to close.
     pub const CLOSING: u8 = 3;
+    /// Accepting connections.
+    pub const LISTENING: u8 = 4;
 }
 
 /// Link properties returned by [`SocketClient::info`].
@@ -213,6 +222,28 @@ impl SocketClient {
         let reply = self.channel.call_with(request, 16, 0)?;
         check_reply(&reply)?;
         reply.payload.first().copied().ok_or(Error::BadState)
+    }
+
+    /// Accept connections on the port `id` was opened with. Returns the
+    /// status byte.
+    pub fn listen(&self, id: u32, backlog: u8) -> Result<u8, Error> {
+        let mut request = Message::new(NET_SOCKET_LISTEN);
+        request.payload.extend_from_slice(&id.to_le_bytes());
+        request.payload.push(backlog);
+        let reply = self.channel.call_with(request, 16, 0)?;
+        check_reply(&reply)?;
+        reply.payload.first().copied().ok_or(Error::BadState)
+    }
+
+    /// Wait up to `timeout_ms` for a connection on a listening socket.
+    /// `Ok(None)` when none came in time.
+    pub fn accept(&self, id: u32, timeout_ms: u32) -> Result<Option<(u32, [u8; 4], u16)>, Error> {
+        let mut request = Message::new(NET_SOCKET_ACCEPT);
+        request.payload.extend_from_slice(&id.to_le_bytes());
+        request.payload.extend_from_slice(&timeout_ms.to_le_bytes());
+        let reply = self.channel.call_with(request, 16, 0)?;
+        check_reply(&reply)?;
+        decode_accept(&reply.payload)
     }
 
     /// Queue bytes for transmission on a connected socket. Returns the status
@@ -339,6 +370,31 @@ fn decode_u32(bytes: &[u8]) -> Result<u32, Error> {
 }
 
 /// Decode the 21-byte [`NET_INFO`] reply.
+/// An `NET_SOCKET_ACCEPT` reply: a connection, or `None` for `AGAIN`.
+pub fn decode_accept(payload: &[u8]) -> Result<Option<(u32, [u8; 4], u16)>, Error> {
+    match payload.first() {
+        Some(&status::OK) if payload.len() == 11 => {
+            let id = u32::from_le_bytes(payload[1..5].try_into().map_err(|_| Error::BadState)?);
+            let mut peer = [0u8; 4];
+            peer.copy_from_slice(&payload[5..9]);
+            Ok(Some((id, peer, u16::from_le_bytes([payload[9], payload[10]]))))
+        }
+        Some(&status::AGAIN) => Ok(None),
+        Some(_) => Err(Error::BadState),
+        None => Err(Error::BadState),
+    }
+}
+
+/// Encode an `NET_SOCKET_ACCEPT` reply for a connection.
+pub fn encode_accept(id: u32, peer: [u8; 4], port: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(11);
+    out.push(status::OK);
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&peer);
+    out.extend_from_slice(&port.to_le_bytes());
+    out
+}
+
 pub fn decode_info(payload: &[u8]) -> Result<NetInfo, Error> {
     if payload.len() != 21 {
         return Err(Error::BadState);

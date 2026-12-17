@@ -2047,24 +2047,22 @@ pub unsafe fn bind_socket(fd: i32, addr: *const u8, len: u32) -> i64 {
         Ok(address) => address,
         Err(errno) => return -errno,
     };
-    // The service chooses the local port when the socket is opened, so only a
-    // request for "any port" can be honoured.
-    if address.port == 0 {
-        0
-    } else {
-        -EOPNOTSUPP
+    // Any local address: the interface has one.
+    match with_socket(fd, |socket| crate::net::bind(socket, address.port)) {
+        Ok(result) => result,
+        Err(errno) => -errno,
     }
 }
 
-pub fn listen_socket(fd: i32) -> i64 {
+pub fn listen_socket(fd: i32, backlog: i32) -> i64 {
     if let Ok(entry) = get(fd) {
         if let Object::Unix(end) = &*entry.lock() {
             // Connections queue from `bind` on.
             return if end.listener.is_some() { 0 } else { -EINVAL };
         }
     }
-    match with_socket(fd, |_| ()) {
-        Ok(()) => -EOPNOTSUPP,
+    match with_socket(fd, |socket| crate::net::listen(socket, backlog)) {
+        Ok(result) => result,
         Err(errno) => -errno,
     }
 }
@@ -2077,6 +2075,20 @@ pub unsafe fn accept(fd: i32, addr: *mut u8, len: *mut u32, flags: i32) -> i64 {
         let (accepted, wait, nonblock, path) = {
             let Ok(entry) = get(fd) else { return -EBADF };
             let object = entry.lock();
+            if let Object::Socket(socket) = &*object {
+                return match crate::net::accept(socket, if flags & SOCK_NONBLOCK != 0 { 0o4000 } else { 0 }) {
+                    Ok((new, peer)) => {
+                        drop(object);
+                        // SAFETY: the Linux contract for accept; a null
+                        // address means the caller does not want it.
+                        if !addr.is_null() {
+                            unsafe { crate::net::write_address(addr, len, peer.address, peer.port) };
+                        }
+                        install_socket(new)
+                    }
+                    Err(errno) => -errno,
+                };
+            }
             let Object::Unix(end) = &*object else { return -EOPNOTSUPP };
             let Some(listener) = &end.listener else { return -EINVAL };
             (listener.accept(), listener.read_wait(), end.nonblock, listener.path.clone())

@@ -8,6 +8,7 @@ pub const EISCONN: i64 = 106;
 pub const ESRCH: i64 = 3;
 pub const EINTR: i64 = 4;
 pub const EAGAIN: i64 = 11;
+pub const EADDRINUSE: i64 = 98;
 pub const EIO: i64 = 5;
 pub const EBADF: i64 = 9;
 pub const ENOMEM: i64 = 12;

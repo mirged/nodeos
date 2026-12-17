@@ -27,7 +27,8 @@ net: DHCP 10.0.2.15/24 via 10.0.2.2, dns 10.0.2.3
 | `netprobe`: the stack's own smoke test | `user/netprobe/` | working |
 | `curl`, from upstream source, HTTP over IPv4 | `scripts/build-curl.sh` | working: HTTP only |
 | `kirc`, from upstream source, an IRC client over IPv4 TCP | `scripts/build-kirc.sh` | working |
-| Listening sockets, IPv6, TLS, ICMP | | not started |
+| Listening sockets: `listen`, `accept`, `httpd` | | working (`make test-httpd`) |
+| IPv6, TLS, ICMP | | not started |
 | NIC interrupts | | not started: the driver polls |
 
 `make test-net` checks the stack (DHCP, a TCP fetch from a server on the host, a
@@ -136,6 +137,8 @@ wait on the launcher channel and every client channel until a message arrives
 | `NET_SOCKET_CLOSE` | id | -- |
 | `NET_SOCKET_SHUTDOWN` | id, how | -- |
 | `NET_SOCKET_INFO` | id | state, local port, peer |
+| `NET_SOCKET_LISTEN` | id, backlog | status (`REFUSED`: the port has a listener) |
+| `NET_SOCKET_ACCEPT` | id, timeout | status, new id, peer address and port |
 
 Timeouts are the mechanism that makes blocking cheap: `u32::MAX` waits until
 something happens, `0` does not wait, anything else is a deadline in
@@ -233,16 +236,34 @@ against `scripts/lib/ircd.py` on the host: registration, a `/join #test`, a
 channel message, and the server's reply, the names list and its echo all read
 back off the socket. The screen is a scrolling transcript, because the console
 has no cursor addressing beyond one row; the IRC protocol path itself is
-complete. DCC file transfer is not exercised: the receiving side opens a
-listening socket, and the stack still returns `EOPNOTSUPP` for `listen`.
+complete. DCC file transfer is not exercised.
+
+### Listening sockets and `httpd`
+
+smoltcp accepts with one socket per connection, so a listening socket is a
+backlog of up to eight smoltcp sockets listening on its port.
+`NET_SOCKET_ACCEPT` hands out one that has connected, as a new socket id, and
+puts a fresh listener in its place. A connection that arrives while all eight
+are taken is reset, where Linux would let the client retry. A listener polls
+readable when `accept` would not wait. liblx maps `bind` to a port (by
+reopening the socket with it, since the service fixes ports at open),
+`listen`, `accept`/`accept4` and `getsockname`.
+
+`httpd [port] [directory]` is a native server for the docs: HTTP/1.0 `GET`
+and `HEAD`, a directory index, Markdown rendered to plain HTML (`?raw` for
+the text), and `..` refused. `make test-httpd` runs it with a QEMU port
+forward and fetches from the host. It also runs an unmodified static glibc
+echo server (`user/lx/tests/linux/tcpserve.c`). Under `make run`, add
+`hostfwd=tcp::8080-:80` to the `-netdev` line to browse the docs at
+`http://localhost:8080/`.
 
 ## 6. Limits, and what would come next
 
-* **No listening sockets.** `listen` and `accept` report `EOPNOTSUPP`: nothing
-  can connect *to* a NodeOS process yet. Doing it properly needs a policy
-  decision the capability set does not have -- the shell grants `NETWORK`, and
-  `NETWORK_BIND` exists in the ABI but nothing asks for it -- plus a port table
-  owned by the service.
+* **Listening is not a separate authority yet.** Any process with a
+  connection to the service may listen on any free port. `NETWORK_BIND`
+  exists in the ABI, but the service cannot see a client's capabilities.
+  The launcher would have to hand out a second kind of connection that may
+  bind. Ports below 1024 are not reserved either.
 * **No IPv6.** smoltcp supports it; the interface has no address, and QEMU's
   user-mode network offers none that routes.
 * **No TLS.** curl's `--without-ssl` is the honest state: an HTTPS fetch needs a

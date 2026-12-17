@@ -441,7 +441,7 @@ unsafe fn dispatch_call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) 
             nr::RECVMSG => fs::recvmsg(a as i32, b as *mut u8, c as i32),
             nr::SHUTDOWN => fs::shutdown_socket(a as i32, b as i32),
             nr::BIND => fs::bind_socket(a as i32, b as *const u8, c as u32),
-            nr::LISTEN => fs::listen_socket(a as i32),
+            nr::LISTEN => fs::listen_socket(a as i32, b as i32),
             nr::GETSOCKNAME => fs::getsockname(a as i32, b as *mut u8, c as *mut u32),
             nr::GETPEERNAME => fs::getpeername(a as i32, b as *mut u8, c as *mut u32),
             nr::SETSOCKOPT => fs::setsockopt(a as i32, b as i32, c as i32),

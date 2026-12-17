@@ -97,7 +97,7 @@ QEMU_FLAGS   = -machine q35 -cpu $(QEMU_CPU) -smp $(QEMU_SMP) -m $(QEMU_MEM) \
 .PHONY: all build kernel tools user modules iso disk run run-hoi4 hoi4-disk run-hollywood run-vm test-vm debug sysroot lx lx-apps curl kirc mlcde gcc demo-video \
         test test-fs test-apps test-video test-cc test-edit test-audio test-shell test-desktop test-shell-parser test-fat-read test-terminal test-doom-libc test-lua test-linux test-gl \
         test-net test-curl test-kirc test-gcc \
-        test-shell-features test-editor test-nodefs test-snapshot stress test-stress \
+        test-shell-features test-editor test-nodefs test-snapshot test-httpd stress test-stress \
         fmt clippy clean help
 
 # --- What you actually run --------------------------------------------------
@@ -231,6 +231,9 @@ modules: tools user
 	$(NXFPACK) $(USER_DIR)/netprobe -o $(MODULE_DIR)/netprobe.nxf --name netprobe \
 		--cap CHANNEL --cap MEMORY --cap NETWORK \
 		--stack 256K --heap 2M --max-memory 8M
+	$(NXFPACK) $(USER_DIR)/httpd -o $(MODULE_DIR)/httpd.nxf --name httpd \
+		--cap CHANNEL --cap MEMORY --cap NETWORK --cap FILE_READ \
+		--stack 256K --heap 32M --max-memory 64M
 	$(NXFPACK) $(USER_DIR)/vm -o $(MODULE_DIR)/vm.nxf --name vm \
 		--cap CHANNEL --cap MEMORY --cap CLOCK --cap FILE_READ --cap VIRTUALIZE \
 		--stack 256K --heap 64M --max-memory 4G
@@ -445,6 +448,10 @@ test: $(ISO_TEST) $(DISK)
 test-fs: $(ISO) $(DISK)
 	@scripts/run-fs-test.sh
 
+# Listening sockets: httpd in the guest, curl on the host.
+test-httpd: lx-apps $(ISO) $(DISK)
+	@scripts/run-httpd-test.sh
+
 # NodeFS snapshots: snapshot and roll back at the shell, check on the host.
 test-snapshot: tools $(ISO) $(DISK)
 	@scripts/run-snapshot-test.sh
@@ -635,6 +642,7 @@ help:
 	  '  make run-usb       The same machine, interactively' \
 	  '  make test-fs       Filesystem I/O through the shell' \
 	  '  make test-snapshot NodeFS snapshot and rollback' \
+	  '  make test-httpd    httpd in the guest, fetched from the host' \
 	  '  make test-apps     Run the console apps from the shell' \
 	  '  make test-cc       Compile and run a C program with cc' \
 	  '  make test-lua      Run Lua 5.4 and a C program built against musl' \
