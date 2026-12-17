@@ -45,6 +45,15 @@ impl Process {
         })
     }
 
+    /// End the process now (`process_kill`), with `exit_code` as its status.
+    /// It runs no handlers; its handles close and its memory is freed.
+    pub fn kill(&self, exit_code: i64) -> Result<(), Error> {
+        // SAFETY: scalar arguments.
+        crate::sys::ok(unsafe {
+            crate::sys::syscall2(Syscall::ProcessKill, self.handle.raw().0 as u64, exit_code as u64)
+        })
+    }
+
     /// Load an NXF image from a VMO into this not-yet-started process.
     pub fn load(&self, image: &crate::mem::Vmo, image_len: u64) -> Result<LoadedImageInfo, Error> {
         let mut info = LoadedImageInfo::default();

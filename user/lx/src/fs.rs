@@ -3171,9 +3171,9 @@ pub unsafe fn unlinkat(dirfd: i32, path: *const u8) -> i64 {
     }
 }
 
-/// The filesystem protocol has no rename (docs/MUSL.md, section 4.2). A
-/// regular file is moved by copying it and removing the original, which is
-/// not atomic; a directory cannot be moved at all.
+/// `FS_RENAME`: atomic on NodeFS, files and directories alike. FAT cannot
+/// rename; there a regular file is copied and the original removed, which is
+/// not atomic, and a directory cannot be moved at all.
 pub unsafe fn renameat(old_dirfd: i32, old: *const u8, new_dirfd: i32, new: *const u8) -> i64 {
     // SAFETY: forwarded contract.
     let paths = unsafe { c_str(old) }

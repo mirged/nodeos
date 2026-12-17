@@ -160,7 +160,9 @@ succeeded and `a || b` only if it failed, using the exit status programs
 report. `>` replaces a file with a command's output, `>>` appends, and
 `program < file` feeds a program its input lines. A program's output and input
 are redirected by handing it a console channel the shell serves itself, not a
-file descriptor. Pipes (`|`) and background jobs (`&`) are rejected.
+file descriptor. `a | b` passes `a`'s output to `b`; each stage runs to
+completion and the next one reads all of its output. `program &` runs in the
+background, `jobs` lists what is still running and `kill %N` ends a job.
 
 `help` groups commands by task; `help cp` (or another command name) shows its usage.
 Directory listings put folders first and show readable file sizes.
@@ -171,8 +173,9 @@ path. `grep` searches literal text and includes line numbers. `more` pages text
 with Space, Enter or q. The normal filesystem commands remain: `ls`, `cat`,
 `write`, `append`, `touch`, `mkdir`, `rm`, `stat`, `df` and `fstest`, and
 `mv`, `head`/`tail [-n N]`, `wc`, `find [dir] [text]`, `rmdir`, `rm -r` and
-`ls -l` (exact sizes, one entry per line). `mv` copies and deletes, because the
-filesystem has no rename, so it moves files only. Writes use exact text;
+`ls -l` (exact sizes, one entry per line). `mv` renames atomically on NodeFS,
+directories included, and refuses to replace a file without `-f`; on a FAT
+disk it copies and deletes, so it moves files only. Writes use exact text;
 include `\n` in a quoted argument when you want a trailing newline.
 `make test-shell-features` checks all of this by reading the disk back.
 FAT creation still uses 8.3 names.

@@ -45,6 +45,9 @@ run 'true || echo skipped >> /tmp/sf1.txt; false && echo skipped >> /tmp/sf1.txt
 run 'nosuchprogram; echo status $? >> /tmp/sf1.txt'
 run 'ls -l /home/examples > /tmp/sf2.txt; wc /tmp/sf1.txt > /tmp/sf3.txt; head -n 2 /tmp/sf1.txt > /tmp/sf4.txt; tail -n 1 /tmp/sf1.txt >> /tmp/sf4.txt'
 run 'mkdir /tmp/sfd; cp /tmp/sf1.txt /tmp/sfd/a.txt; mv /tmp/sfd/a.txt /tmp/sfd/b.txt; find /tmp b.txt > /tmp/sf5.txt'
+run 'mkdir /tmp/mvd; write /tmp/mvd/in.txt moved-dir; mv /tmp/mvd /tmp/mvd2; cat /tmp/mvd2/in.txt > /tmp/sf9.txt'
+run 'write /tmp/mv1.txt one; write /tmp/mv2.txt two; mv /tmp/mv1.txt /tmp/mv2.txt; cat /tmp/mv2.txt >> /tmp/sf9.txt; mv -f /tmp/mv1.txt /tmp/mv2.txt; cat /tmp/mv2.txt >> /tmp/sf9.txt'
+run 'jobs > /tmp/sf10.txt; kill %7 >> /tmp/sf10.txt'
 run 'mkdir /tmp/sfd/sub; write /tmp/sfd/sub/c.txt x; rmdir /tmp/sfd/sub; rm -r /tmp/sfd; echo removed >> /tmp/sf5.txt'
 run 'export GREETING=hi; env > /tmp/sf6.txt; tree > /tmp/sf7.txt'
 run 'cd /tmp; pwd > /tmp/sf8.txt; cp /system/commands/tree.nxf /tmp/walk.nxf && walk >> /tmp/sf8.txt; rm /tmp/walk.nxf; cd'
@@ -72,6 +75,11 @@ check "wc counts lines, words, bytes" sf3.txt "/tmp/sf1.txt"
 check "head and tail" sf4.txt "hello world worlds"
 check "mv and find" sf5.txt "/tmp/sfd/b.txt"
 check "rmdir and rm -r" sf5.txt "removed"
+check "jobs with none running" sf10.txt "No background jobs."
+check "mv renames a directory" sf9.txt "moved-dir"
+# Plain mv must leave mv2.txt as "two"; only mv -f puts "one" there.
+check "mv refuses to replace an existing file" sf9.txt "two"
+check "mv -f replaces it" sf9.txt "one"
 check "export passes variables" sf6.txt "GREETING=hi"
 check "a program's output redirected" sf7.txt "tree: /"
 check "programs start in the shell's directory" sf8.txt "/tmp"

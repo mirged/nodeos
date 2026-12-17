@@ -563,16 +563,34 @@ pub fn command(
                     destination = resolve(&destination, name);
                 }
             }
-            // The filesystem has no rename, so a move is a copy and a delete,
-            // which works for files only.
             let node = open(files, &source)?;
             close(files, node.node);
-            if node.kind != fs_kind::FILE {
-                crate::fail(console, "mv: only files can be moved; the filesystem has no rename\n");
-                return Ok(());
+            // Like cp, refuse to replace something without -f. A rename that
+            // only changes case names the same node, so it never collides.
+            if !force && !source.eq_ignore_ascii_case(&destination) {
+                if call(files, Message::new(proto::FS_STAT).with_payload(destination.as_bytes())).is_ok() {
+                    crate::fail(console, &format!("mv: {destination} exists; use mv -f to replace it\n"));
+                    return Ok(());
+                }
             }
-            copy_file(files, &source, &destination, force)?;
-            call(files, Message::new(proto::FS_UNLINK).with_payload(source.as_bytes()))?;
+            // NodeFS renames atomically, files and directories alike. A FAT
+            // volume answers NotSupported; then a file is copied and deleted.
+            let mut payload = Vec::with_capacity(source.len() + destination.len() + 1);
+            payload.extend_from_slice(source.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(destination.as_bytes());
+            match call(files, Message::new(proto::FS_RENAME).with_payload(&payload)) {
+                Ok(_) => {}
+                Err(Error::NotSupported) => {
+                    if node.kind != fs_kind::FILE {
+                        crate::fail(console, "mv: this volume cannot rename, so only files can be moved\n");
+                        return Ok(());
+                    }
+                    copy_file(files, &source, &destination, force)?;
+                    call(files, Message::new(proto::FS_UNLINK).with_payload(source.as_bytes()))?;
+                }
+                Err(e) => return Err(e),
+            }
         }
         "head" | "tail" => {
             let (count, at) = match args.first().map(String::as_str) {
