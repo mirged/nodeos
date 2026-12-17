@@ -46,6 +46,28 @@ mod virtio {
         }
     }
 }
+mod block {
+    use crate::virtio::VirtioBlk;
+    use crate::Error;
+    /// The service's `BlockDev`, with only the variant a host test can build.
+    pub enum BlockDev {
+        Virtio(VirtioBlk),
+    }
+    impl BlockDev {
+        pub fn read(&mut self, sector: u64, out: &mut [u8]) -> Result<(), Error> {
+            let BlockDev::Virtio(disk) = self;
+            disk.read(sector, out)
+        }
+        pub fn write(&mut self, sector: u64, bytes: &[u8]) -> Result<(), Error> {
+            let BlockDev::Virtio(disk) = self;
+            disk.write(sector, bytes)
+        }
+        pub fn requests(&self) -> u64 {
+            let BlockDev::Virtio(disk) = self;
+            disk.requests()
+        }
+    }
+}
 #[path = "../src/fat.rs"]
 #[allow(dead_code)]
 mod fat;
@@ -94,7 +116,7 @@ fn volume(
         bytes,
         reads: reads.clone(),
     };
-    (fat::Fat::mount(disk).unwrap(), entry, reads, expected)
+    (fat::Fat::mount(block::BlockDev::Virtio(disk)).unwrap(), entry, reads, expected)
 }
 #[test]
 fn contiguous_reads_are_batched() {

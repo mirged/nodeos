@@ -1,0 +1,54 @@
+# Build NodeOS and run the fast tests on every push and pull request.
+#
+# Host-only tests run first; the QEMU suites use KVM, which GitHub's Linux
+# runners expose once /dev/kvm is made accessible. The slow suites that
+# download or build large toolchains (gcc, curl, gl, hoi4) are left to
+# local runs.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup show && rustup component add rustfmt clippy
+      - name: Host unit tests
+        run: |
+          make test-shell-parser test-nodefs test-fat-read test-terminal test-editor test-doom-libc
+
+  qemu:
+    runs-on: ubuntu-24.04
+    needs: host
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 grub-pc-bin grub-efi-amd64-bin \
+            grub-common xorriso mtools lld
+      - name: KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Build
+        run: make
+      - name: Kernel self-tests
+        run: make test
+      - name: Filesystem, apps and shell
+        env:
+          ACCEL: -accel kvm
+        run: |
+          make test-fs test-apps test-shell-features
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: serial-logs
+          path: build/*.log
