@@ -37,7 +37,7 @@ and the whole thing runs in QEMU today.
 | Processes, threads, per-thread kernel stacks with guard pages | working |
 | Modular scheduler: real-time / interactive / normal / background | working |
 | Typed IPC channels, capability transfer, backpressure, call/reply | working |
-| 50-syscall ABI over `SYSCALL`/`iretq`, validated user pointers | working |
+| 60-syscall ABI over `SYSCALL`/`iretq`, validated user pointers | working |
 | NXF executable format, loader, and host packer | working |
 | Userspace runtime (`libnode`) and `init` running in ring 3 | working |
 | Per-process resource namespaces (kernel object + launcher policy) | partial |
@@ -61,7 +61,7 @@ and the whole thing runs in QEMU today.
 | Hearts of Iron IV, the unmodified Linux build (`docs/HOI4.md`) | menu and campaign playable, slowly (4-6 fps) |
 | NodeFS: copy-on-write, checksummed, crash-consistent disk (`docs/FILESYSTEM.md`) | working; FAT still mounts |
 | Real PCs from a USB stick: UEFI, USB keyboard and mouse, external monitor (`docs/HARDWARE.md`) | tested in QEMU (UEFI, xHCI, two GPUs); disk in RAM, no network or sound |
-| Userspace services (ramfs, devmgr) | in progress |
+| Userspace services: `fs`, `net`, `display`, `console`, `audio`, `usb`, started by the kernel's launcher in dependency order | working |
 
 ## Quick start
 
