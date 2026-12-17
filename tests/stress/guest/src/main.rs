@@ -83,6 +83,8 @@ const CASES: &[(&str, &str, &str, CaseFn)] = &[
     ("caps-undeclared", "5-authority", "use a capability class the NXF header never declared", case_caps_undeclared),
     ("rights-map-noread-protect", "5-authority", "MAP-only VMO handle, then memory_protect(READ)", case_rights_protect),
     ("rights-map-noread-direct", "5-authority", "MAP-only VMO handle mapped with no permissions, then read", case_rights_direct),
+    // 6. Everything at once.
+    ("fuzz-syscalls", "6-fuzz", "random syscalls with hostile handles, pointers and lengths; parameter = seed", case_fuzz),
 ];
 
 fn run(env: Env) -> i32 {
@@ -834,4 +836,456 @@ fn case_rights_direct(_: Option<u64>) -> Outcome {
     } else {
         Outcome::Fail("a mapping with no permissions was readable from ring 3 (contents differed)".into())
     }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Syscall fuzzing
+// ---------------------------------------------------------------------------
+//
+// Worker threads make random syscalls. Every argument is drawn from a palette
+// of values that tend to find bugs: live handles this case owns, the same
+// handles with a stale generation, garbage handles, null, kernel addresses,
+// non-canonical addresses, a scratch buffer (and its edges), and lengths at
+// the usual boundaries. The scratch buffer is filled once with palette values,
+// so a syscall that reads a structure from it reads hostile pointers too.
+//
+// The fuzzer must not simply shoot itself, so a few calls are never made
+// (exit, upcalls, thread creation and interrupts that could target this
+// process, the native-syscall range), and memory operations on this
+// process's own address space are steered into the scratch buffer. A worker
+// that blocks is abandoned and replaced by the watchdog.
+//
+// PASS: the kernel took every call without panicking or hanging, and the
+// harness's liveness probe still answers afterwards.
+
+const FUZZ_SCRATCH: u64 = 64 * 1024;
+const FUZZ_CALLS: u64 = 2_000_000;
+const FUZZ_SECONDS: u64 = 60;
+const FUZZ_MAX_WORKERS: u64 = 24;
+const FUZZ_POOL: usize = 16;
+/// Pool slots the main loop keeps filled: a scratch VMO, two channel pairs, three VMOs.
+const FUZZ_FIXED: usize = 8;
+
+static FUZZ_CALLS_DONE: AtomicU64 = AtomicU64::new(0);
+static FUZZ_STOP: AtomicBool = AtomicBool::new(false);
+static FUZZ_SEED: AtomicU64 = AtomicU64::new(0);
+static FUZZ_SCRATCH_BASE: AtomicU64 = AtomicU64::new(0);
+static FUZZ_WORKERS: AtomicU64 = AtomicU64::new(0);
+/// Handles the workers may hand to the kernel: objects this case created.
+static FUZZ_HANDLES: [AtomicU64; FUZZ_POOL] = [const { AtomicU64::new(0) }; FUZZ_POOL];
+static FUZZ_REPLACED: AtomicU64 = AtomicU64::new(0);
+/// The call each worker is in, packed as `number | a0 << 8`: on a stall, where it is stuck.
+static FUZZ_LAST: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+/// Calls the kernel accepted, per syscall number: how deep the fuzzing went.
+static FUZZ_OK: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+/// Never made: each one only ever hurts the fuzzer itself.
+const FUZZ_SKIP: &[Syscall] = &[
+    Syscall::ProcessExit,
+    Syscall::ThreadExit,
+    Syscall::ThreadCreate,
+    Syscall::ThreadStart,
+    Syscall::ThreadSetFsBase,
+    Syscall::ProcessKill,
+    Syscall::UpcallRegister,
+    Syscall::UpcallReturn,
+    Syscall::ThreadInterrupt,
+    Syscall::ProcessInterrupt,
+    Syscall::ProcessSetNativeRange,
+    // Fine for the kernel, but it fills the serial log the harness reads.
+    Syscall::DebugLog,
+];
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+fn fuzz_value(rng: &mut Rng) -> u64 {
+    let scratch = FUZZ_SCRATCH_BASE.load(Ordering::Relaxed);
+    let pool = fuzz_pool(rng);
+    match rng.below(20) {
+        0 => 0,
+        1 => u64::MAX,
+        2 | 3 => pool,
+        // The same slot, a generation far from any live one: stale.
+        4 => pool.wrapping_add(0x100 << 20) & 0xFFFF_FFFF,
+        5 => rng.next() & 0xFFFF_FFFF,
+        6 => scratch,
+        7 => scratch + (rng.below(FUZZ_SCRATCH) & !7),
+        8 => scratch + FUZZ_SCRATCH - 1 - rng.below(16),
+        // Kernel half: the direct map, the kernel image, the very top.
+        9 => [0xFFFF_8000_0000_0000, 0xFFFF_FFFF_8000_0000, 0xFFFF_FFFF_FFFF_F000][rng.below(3) as usize],
+        // Non-canonical.
+        10 => 0x0000_8000_0000_0000 + (rng.below(1 << 20) << 12),
+        11 => 0x0000_7FFF_FFFF_F000 + rng.below(0x2000),
+        12 | 13 => rng.below(64),
+        14 => 1 << rng.below(64),
+        15 => (1u64 << rng.below(64)).wrapping_sub(1),
+        16 => [4095, 4096, 4097, 65536, 65537, 1 << 20, 1 << 32][rng.below(7) as usize],
+        // A deadline: now, soon, or never.
+        17 => libnode::clock_ns() + rng.below(2_000_000),
+        _ => rng.next(),
+    }
+}
+
+/// Keep memory operations on this process's own space inside the scratch
+/// buffer; leave them alone when they name some other space or a kernel or
+/// non-canonical address, which is what they are there to test.
+fn fuzz_steer(call: Syscall, a: &mut [u64; 6], rng: &mut Rng) {
+    let scratch = FUZZ_SCRATCH_BASE.load(Ordering::Relaxed);
+    // Address 0 counts: a range starting there covers this program's code.
+    let in_user = |x: u64| x < 0x0000_8000_0000_0000;
+    let steer = |x: &mut u64, rng: &mut Rng| {
+        if in_user(*x) {
+            *x = scratch + (rng.below(FUZZ_SCRATCH) & !0xFFF);
+        }
+    };
+    match call {
+        Syscall::MemoryUnmap | Syscall::MemoryProtect => steer(&mut a[1], rng),
+        Syscall::MemoryUnmapRange | Syscall::MemoryProtectRange | Syscall::MemoryDiscard => {
+            if in_user(a[1]) {
+                steer(&mut a[1], rng);
+                a[2] = a[2].min(scratch + FUZZ_SCRATCH - a[1]);
+            }
+        }
+        // memory_map(space, vmo, offset, len, flags, hint): a fixed hint
+        // would map over this program's own code.
+        Syscall::MemoryMap => steer(&mut a[5], rng),
+        // Futex words outside the scratch buffer might be this program's
+        // own locks.
+        Syscall::FutexWait | Syscall::FutexWake => steer(&mut a[0], rng),
+        _ => {}
+    }
+    // Deadlines (0 is "never") are kept within a few milliseconds: a wait
+    // that never ends is correct, and only costs the fuzzer a worker. A
+    // wait holds the objects it parks on, so closing them wakes nobody.
+    if matches!(call, Syscall::Wait | Syscall::FutexWait) {
+        let soon = libnode::clock_ns() + 5_000_000;
+        if a[2] == 0 || a[2] > soon {
+            a[2] = soon - rng.below(5_000_000);
+        }
+    }
+    match call {
+        _ => {}
+    }
+}
+
+/// A live handle from the pool, if one turns up in a few tries.
+fn fuzz_pool(rng: &mut Rng) -> u64 {
+    let mut handle = 0;
+    for _ in 0..4 {
+        handle = FUZZ_HANDLES[rng.below(FUZZ_POOL as u64) as usize].load(Ordering::Relaxed);
+        if handle != 0 {
+            break;
+        }
+    }
+    handle
+}
+
+/// Mostly valid arguments for the calls that random ones never get past.
+fn fuzz_structured(
+    call: Syscall,
+    a: &mut [u64; 6],
+    rng: &mut Rng,
+    descriptors: &mut [MessageDescriptor; 2],
+    handles: &mut [u32; 8],
+    items: &mut [WaitItem; 4],
+) {
+    for handle in handles.iter_mut() {
+        *handle = fuzz_pool(rng) as u32;
+    }
+    for descriptor in descriptors.iter_mut() {
+        *descriptor = MessageDescriptor {
+            kind: rng.next() as u32,
+            flags: libnode::abi::MessageFlags::NON_BLOCKING.0 | if rng.below(4) == 0 { rng.next() as u32 } else { 0 },
+            txid: if rng.below(2) == 0 { 0 } else { rng.next() },
+            payload: fuzz_value(rng),
+            payload_len: [0, 1, 64, 4096, 65536, 65537, u32::MAX][rng.below(7) as usize],
+            handle_count: rng.below(10) as u32,
+            handles: if rng.below(4) == 0 { fuzz_value(rng) } else { handles.as_ptr() as u64 },
+        };
+    }
+    for item in items.iter_mut() {
+        *item = WaitItem {
+            handle: libnode::HandleValue(fuzz_pool(rng) as u32),
+            wanted: 1 << rng.below(8),
+            observed: 0,
+            _reserved: 0,
+        };
+    }
+    let soon = libnode::clock_ns() + rng.below(1_000_000);
+    match call {
+        Syscall::ChannelSend | Syscall::ChannelReceive => {
+            a[0] = fuzz_pool(rng);
+            a[1] = descriptors.as_ptr() as u64;
+        }
+        Syscall::ChannelCall => {
+            a[0] = fuzz_pool(rng);
+            a[1] = descriptors.as_ptr() as u64;
+            a[2] = descriptors[1..].as_ptr() as u64;
+        }
+        Syscall::Wait => {
+            a[0] = items.as_ptr() as u64;
+            a[1] = 1 + rng.below(4);
+            a[2] = soon;
+        }
+        // memory_map(space, vmo, offset, len, flags | window << 16, hint)
+        Syscall::MemoryMap => {
+            a[0] = 0;
+            a[1] = fuzz_pool(rng);
+            a[2] = rng.below(4) * PAGE;
+            a[3] = (1 + rng.below(16)) * PAGE;
+            a[4] = rng.below(8) | (rng.below(7) << 16);
+            a[5] = 0;
+        }
+        // memory_transfer(vmo, offset, ptr, len, to_vmo)
+        Syscall::MemoryTransfer => {
+            a[0] = fuzz_pool(rng);
+            a[1] = rng.below(3 * PAGE);
+            a[4] = rng.below(2);
+        }
+        Syscall::CapabilityDuplicate | Syscall::CapabilityQuery | Syscall::CapabilityRevoke | Syscall::ObjectSignal => {
+            a[0] = fuzz_pool(rng);
+            a[1] = rng.next() & 0xFFFF;
+        }
+        Syscall::MemoryAllocate => {
+            a[0] = (1 + rng.below(64)) * PAGE;
+            a[1] = rng.below(2);
+        }
+        _ => {}
+    }
+    // Then break one argument.
+    let broken = rng.below(8) as usize;
+    if broken < 6 {
+        a[broken] = fuzz_value(rng);
+    }
+}
+
+extern "C" fn fuzz_worker(index: u64) -> ! {
+    let mut rng = Rng(FUZZ_SEED.load(Ordering::Relaxed) ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    while !FUZZ_STOP.load(Ordering::Relaxed) {
+        let number = 1 + rng.below(Syscall::MAX + 1);
+        let Some(call) = Syscall::from_u64(number) else {
+            FUZZ_CALLS_DONE.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        if FUZZ_SKIP.contains(&call) {
+            continue;
+        }
+        let mut a = [0u64; 6];
+        for value in a.iter_mut() {
+            *value = fuzz_value(&mut rng);
+        }
+        // Structures the kernel reads and writes, on this worker's own stack
+        // so that nothing the kernel does to the scratch buffer can hurt the
+        // worker. Half the time a call gets mostly valid arguments with one
+        // field mutated, which is what reaches past the first check.
+        let mut descriptors = [MessageDescriptor::default(); 2];
+        let mut handles = [0u32; 8];
+        let mut items = [WaitItem::default(); 4];
+        if rng.below(2) == 0 {
+            fuzz_structured(call, &mut a, &mut rng, &mut descriptors, &mut handles, &mut items);
+        }
+        fuzz_steer(call, &mut a, &mut rng);
+        // SAFETY: deliberately hostile arguments; the kernel must validate
+        // them all. Anything that could write this program's own memory was
+        // steered into the scratch buffer above.
+        FUZZ_LAST[index as usize % 64].store(number, Ordering::Relaxed);
+        let raw = unsafe { sys::syscall6(call, a[0], a[1], a[2], a[3], a[4], a[5]) };
+        if raw >= 0 {
+            FUZZ_OK[number as usize % 64].fetch_add(1, Ordering::Relaxed);
+        }
+        // A mapping in this process is undone at once: thousands of them
+        // would only measure the missing resource accounting (case 4).
+        if raw > 0 && call == Syscall::MemoryMap && a[0] == 0 {
+            unmap(raw as u64);
+        }
+        // A new object goes into the pool, and the one it displaces is
+        // closed, so the case does not leak its way into the known
+        // resource-accounting failures.
+        if raw > 0 && matches!(call, Syscall::MemoryAllocate | Syscall::CapabilityDuplicate) {
+            // Slots below FUZZ_FIXED belong to the main loop.
+            let slot = &FUZZ_HANDLES[(FUZZ_FIXED as u64 + rng.below((FUZZ_POOL - FUZZ_FIXED) as u64)) as usize];
+            let old = slot.swap(raw as u64, Ordering::Relaxed);
+            if old != 0 {
+                close(old);
+            }
+        }
+        FUZZ_CALLS_DONE.fetch_add(1, Ordering::Relaxed);
+    }
+    libnode::thread::exit(0)
+}
+
+fn fuzz_spawn(process: u64) -> Result<(), String> {
+    let (_, _, rsp) = make_stack().map_err(|e| format!("stack mapping failed ({e:?})"))?;
+    FUZZ_WORKERS.fetch_add(1, Ordering::Relaxed);
+    let thread = thread_create(process, fuzz_worker_trampoline as *const () as usize as u64, rsp, None)
+        .map_err(|e| format!("thread_create failed ({e:?})"))?;
+    // The thread handle is not needed: workers are never joined.
+    close(thread);
+    Ok(())
+}
+
+/// Workers take their index from a counter, since `thread_create` passes no
+/// argument.
+extern "C" fn fuzz_worker_trampoline(_: u64) -> ! {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    fuzz_worker(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Replace whichever fixed pool objects the workers have closed, revoked or
+/// given away. The scratch VMO (slot 0) is left alone: its mapping matters,
+/// not its handle.
+fn fuzz_refill() {
+    let dead = |slot: usize| {
+        let handle = FUZZ_HANDLES[slot].load(Ordering::Relaxed);
+        handle == 0 || query(handle).is_err()
+    };
+    for pair in [(1, 2), (3, 4)] {
+        if dead(pair.0) || dead(pair.1) {
+            if let Ok((a, b)) = channel_pair() {
+                for (slot, fresh) in [(pair.0, a), (pair.1, b)] {
+                    let old = FUZZ_HANDLES[slot].swap(fresh, Ordering::Relaxed);
+                    if old != 0 {
+                        close(old);
+                    }
+                }
+            }
+        }
+    }
+    for slot in 5..FUZZ_FIXED {
+        if dead(slot) {
+            if let Ok(fresh) = vmo_alloc(4 * PAGE) {
+                let old = FUZZ_HANDLES[slot].swap(fresh, Ordering::Relaxed);
+                if old != 0 {
+                    close(old);
+                }
+            }
+        }
+    }
+}
+
+fn case_fuzz(parameter: Option<u64>) -> Outcome {
+    const CASE: &str = "fuzz-syscalls";
+    let seed = parameter.unwrap_or_else(|| {
+        let mut bytes = [0u8; 8];
+        // SAFETY: `bytes` is writable for its length.
+        unsafe { sys::syscall2(Syscall::Entropy, bytes.as_mut_ptr() as u64, 8) };
+        u64::from_le_bytes(bytes)
+    });
+    FUZZ_SEED.store(seed, Ordering::Relaxed);
+    note(CASE, &format!("seed {seed} (rerun with: stress.nxf {CASE} {seed})"));
+
+    let Some(process) = self_process() else { return Outcome::Error("could not find own process handle".into()) };
+    let Ok(vmo) = vmo_alloc(FUZZ_SCRATCH) else { return Outcome::Error("scratch allocation failed".into()) };
+    let Ok(scratch) = map(vmo, 0, FUZZ_SCRATCH, MapFlags::READ.or(MapFlags::WRITE), MapWindow::Shared, 0) else {
+        return Outcome::Error("scratch mapping failed".into());
+    };
+    FUZZ_SCRATCH_BASE.store(scratch, Ordering::Relaxed);
+    FUZZ_HANDLES[0].store(vmo, Ordering::Relaxed);
+    if let Ok((a, b)) = channel_pair() {
+        FUZZ_HANDLES[1].store(a, Ordering::Relaxed);
+        FUZZ_HANDLES[2].store(b, Ordering::Relaxed);
+    }
+    // A second pair, and a few more objects, so a random pick is usually live.
+    fuzz_refill();
+    let mut rng = Rng(seed | 1);
+    // SAFETY: the scratch mapping is FUZZ_SCRATCH bytes, readable and
+    // writable, and nothing else uses it yet. After this the program never
+    // touches it again: the kernel may unmap or protect it at any time.
+    unsafe {
+        let words = core::slice::from_raw_parts_mut(scratch as *mut u64, (FUZZ_SCRATCH / 8) as usize);
+        for word in words.iter_mut() {
+            *word = fuzz_value(&mut rng);
+        }
+    }
+
+    // A fault in a worker is the fuzzer hitting itself, not a kernel bug.
+    expect_fault(CASE);
+    let start = libnode::clock_ns();
+    if let Err(e) = fuzz_spawn(process) {
+        return Outcome::Error(e);
+    }
+    let mut last = 0;
+    let mut stalled = 0;
+    let mut reported = 0;
+    loop {
+        for _ in 0..10 {
+            sleep_ms(10);
+            fuzz_refill();
+        }
+        let done = FUZZ_CALLS_DONE.load(Ordering::Relaxed);
+        let elapsed = libnode::clock_ns() - start;
+        if done >= FUZZ_CALLS || elapsed >= FUZZ_SECONDS * 1_000_000_000 {
+            break;
+        }
+        if done / 200_000 > reported {
+            reported = done / 200_000;
+            note(CASE, &format!("{done} calls, {} workers", FUZZ_WORKERS.load(Ordering::Relaxed)));
+        }
+        if done == last {
+            stalled += 1;
+            // 300 ms without a single call: every worker is blocked.
+            if stalled >= 3 {
+                stalled = 0;
+                if FUZZ_WORKERS.load(Ordering::Relaxed) >= FUZZ_MAX_WORKERS {
+                    note(CASE, "every worker is blocked and the limit is reached; stopping early");
+                    break;
+                }
+                // Close the channel pair under whoever is blocked on it:
+                // a call waiting for a reply nobody sends, a full queue.
+                // That must wake them with an error, not strand them.
+                if let Ok((a, b)) = channel_pair() {
+                    for (slot, fresh) in [(1, a), (2, b)] {
+                        let old = FUZZ_HANDLES[slot].swap(fresh, Ordering::Relaxed);
+                        if old != 0 {
+                            close(old);
+                        }
+                    }
+                }
+                sleep_ms(50);
+                if FUZZ_CALLS_DONE.load(Ordering::Relaxed) != done {
+                    last = FUZZ_CALLS_DONE.load(Ordering::Relaxed);
+                    continue;
+                }
+                FUZZ_REPLACED.fetch_add(1, Ordering::Relaxed);
+                let workers = FUZZ_WORKERS.load(Ordering::Relaxed);
+                let stuck: alloc::vec::Vec<u64> =
+                    (0..workers.min(64)).map(|i| FUZZ_LAST[i as usize].load(Ordering::Relaxed)).collect();
+                note(CASE, &format!("all workers blocked; last calls {stuck:?}"));
+                if let Err(e) = fuzz_spawn(process) {
+                    return Outcome::Error(e);
+                }
+            }
+        } else {
+            stalled = 0;
+        }
+        last = done;
+    }
+    FUZZ_STOP.store(true, Ordering::Relaxed);
+    let done = FUZZ_CALLS_DONE.load(Ordering::Relaxed);
+    let mut accepted = String::new();
+    for (number, count) in FUZZ_OK.iter().enumerate() {
+        let count = count.load(Ordering::Relaxed);
+        if count > 0 {
+            accepted.push_str(&format!(" {number}:{count}"));
+        }
+    }
+    note(CASE, &format!("accepted (syscall:count):{accepted}"));
+    Outcome::Pass(format!(
+        "{done} calls in {} ms; {} blocked worker(s) replaced; the kernel stayed up",
+        (libnode::clock_ns() - start) / 1_000_000,
+        FUZZ_REPLACED.load(Ordering::Relaxed)
+    ))
 }

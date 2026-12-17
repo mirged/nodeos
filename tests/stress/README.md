@@ -47,7 +47,7 @@ threshold instead of draining the machine, and starvation cases stop after
 
 ---
 
-## The five weaknesses
+## The weaknesses
 
 ### 1. Arithmetic overflow on user-controlled values is a one-syscall kernel panic
 
@@ -144,6 +144,27 @@ flag the region did not already have, not only WRITE and EXECUTE. In
 `memory_map` require `READ` whenever it installs a present mapping.
 
 ---
+
+## 6. Syscall fuzzing
+
+`fuzz-syscalls [seed]` makes about two million random syscalls from worker
+threads. Arguments come from a palette: live handles, stale-generation
+handles, garbage, null, kernel and non-canonical addresses, a scratch buffer
+and its edges, boundary lengths. Half the calls are built mostly valid
+(a real channel, a message descriptor, a wait array) with one field broken,
+which is what gets past the first check. It prints its seed. Rerun a failure
+with `run /tmp/stress.nxf fuzz-syscalls <seed>`; replay is deterministic only
+with one worker.
+
+It never makes the calls that can only hurt itself: exit, upcalls, thread
+creation, interrupts and the native-syscall range. Memory operations on its
+own address space are steered into the scratch buffer, and wait deadlines are
+kept to a few milliseconds. A watchdog replaces any worker that stays blocked.
+The case runs with stress.nxf's own capabilities (`CHANNEL`, `MEMORY`), so it
+reaches the process, device and hypervisor calls only as far as their
+capability check. Build with `STRESS_CAPS` to go further.
+
+At the end it notes how many calls the kernel accepted, per syscall number.
 
 ## Interactions and knobs
 

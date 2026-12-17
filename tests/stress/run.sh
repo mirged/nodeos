@@ -44,12 +44,13 @@ ALL_CASES=(
     thread-noncanon-rip thread-noncanon-rsp
     mem-commit-quota vmo-metadata-quota heap-exhaust-crash cpu-interactive-starve cpu-rt-unbounded
     caps-undeclared rights-map-noread-protect rights-map-noread-direct
+    fuzz-syscalls
 )
 
 # Cases that run longer than the default.
 case_timeout() {
     case "$1" in
-        chan-self-cycle|heap-exhaust-crash) echo $(( CASE_TIMEOUT * 3 )) ;;
+        chan-self-cycle|heap-exhaust-crash|fuzz-syscalls) echo $(( CASE_TIMEOUT * 3 )) ;;
         *) echo "${CASE_TIMEOUT}" ;;
     esac
 }
