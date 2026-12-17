@@ -391,7 +391,9 @@ with the mouse. Measured so far:
   second (futex and `clock_gettime`), about 1% of one CPU, so a vDSO can
   wait.
 * `LX_STATS=1` prints frames and the busiest syscalls every ten seconds.
-  `LX_SUMMARY=1` prints an `strace -c`-style table when the program exits:
+  `run-hoi4.sh` opens a QEMU window to play in when there is a desktop
+  session, and runs headless with `HEADLESS=1`.
+* `LX_SUMMARY=1` prints an `strace -c`-style table when the program exits:
   calls, total and per-call time, and errors per syscall, by name, with
   the syscalls liblx answered `ENOSYS` listed last, which is the to-do list
   for the next port.
@@ -401,8 +403,6 @@ with the mouse. Measured so far:
   `scripts/prof-report.py <serial log> --root build/linux-root-hoi4
   --map /games/hoi4=<game dir>` on the host to get function names. This is
   the tool for the unexplained three-minute load.
-  `run-hoi4.sh` opens a QEMU window to play in when there is a desktop
-  session, and runs headless with `HEADLESS=1`.
 * Loading takes about 3 minutes, against 20-30 seconds for the same game on
   the host. That is not explained yet.
 
