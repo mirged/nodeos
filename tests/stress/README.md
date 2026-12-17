@@ -13,12 +13,12 @@ tests/stress/run.sh --list                         # names and descriptions
 `make test-stress` builds `build/stress/stress.nxf`, then `tests/stress/run.sh`
 does the following for each case:
 
-1. copies `build/disk.img` to `build/stress/disk.img` and puts `stress.nxf` on
+1. copies the base disk (`$(DISK)`, NodeFS or FAT) to `build/stress/disk.img` and puts `stress.nxf` on
    the copy, so the real disk image is never modified;
 2. boots `build/nodeos.iso` with that disk and types
-   `run /bin/stress.nxf <case>` at the shell;
+   `run /tmp/stress.nxf <case>` at the shell;
 3. waits for a verdict, a kernel panic, the guest dying, or a timeout;
-4. if the case returned, runs `run /bin/stress.nxf alive` to confirm that the
+4. if the case returned, runs `run /tmp/stress.nxf alive` to confirm that the
    machine still schedules, allocates and passes messages.
 
 | Verdict | Meaning |
@@ -28,8 +28,16 @@ does the following for each case:
 | **ERROR** | The case could not set itself up. This is not a verdict on the kernel. |
 
 Logs are kept in `build/stress/<case>.log`. The script exits non-zero unless
-every case passes. All cases are expected to **FAIL on the current tree**:
-each one documents a live weakness, and its fix should turn it PASS.
+every case passes. Each case documents a weakness found in an audit; its fix
+turns it PASS. Status (2026-12-17), on a NodeFS disk:
+
+| Weakness | Cases | Status |
+|---|---|---|
+| 1. overflow | all four | PASS (`overflow-fault-offset` would still rather be rejected at map time) |
+| 2. channel graphs | both | PASS: an endpoint cannot be sent into its own queue (a cycle through other channels is still possible) |
+| 3. thread entry | both | PASS: `thread_create`/`process_start` reject non-canonical `rip`/`rsp` |
+| 4. accounting | `cpu-*` PASS; `mem-commit-quota`, `vmo-metadata-quota`, `heap-exhaust-crash` | **FAIL** |
+| 5. authority | all three | PASS: the loader narrows a process to its declared classes; `memory_protect` checks the handle's rights |
 
 The guest is safe to run. Everything happens inside QEMU (KVM if `/dev/kvm` is
 usable; set `ACCEL=` to force TCG). The guest has no disk other than the
@@ -139,13 +147,13 @@ flag the region did not already have, not only WRITE and EXECUTE. In
 
 ## Interactions and knobs
 
-* `cpu-rt-unbounded` currently reaches the scheduler only through weakness 5.
-  Once `caps-undeclared` is fixed it will PASS with `CapabilityDenied`. To
+* `cpu-rt-unbounded` reached the scheduler only through weakness 5, so now
+  that `caps-undeclared` is fixed it PASSes with `CapabilityDenied`. To
   keep testing the budget fix after that, repackage with CLOCK:
   `make test-stress STRESS_CAPS="--cap CHANNEL --cap MEMORY --cap CLOCK" CASES=cpu-rt-unbounded`
   (and expect `caps-undeclared` to fail in that configuration).
 * A number after the case name changes its size, for example
-  `run /bin/stress.nxf chan-nest-drop 500` or `chan-self-cycle 100000`.
+  `run /tmp/stress.nxf chan-nest-drop 500` or `chan-self-cycle 100000`.
   The harness always uses the defaults.
 * `chan-self-cycle` PASSing means the kernel survived 2 M cycles. Without a
   kernel-memory counter visible to userspace, it cannot prove that nothing at

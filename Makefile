@@ -593,7 +593,7 @@ stress: tools user
 # One fresh QEMU boot per case. `make test-stress CASES="overflow-transfer
 # chan-nest-drop"` runs a subset; `tests/stress/run.sh --list` names them all.
 test-stress: stress $(ISO) $(DISK)
-	@tests/stress/run.sh $(CASES)
+	@STRESS_BASE_DISK=$(abspath $(DISK)) tests/stress/run.sh $(CASES)
 
 # --- Maintenance ------------------------------------------------------------
 

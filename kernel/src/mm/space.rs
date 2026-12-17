@@ -384,6 +384,13 @@ impl AddressSpace {
         {
             return Err(SpaceError::PermissionEscalation);
         }
+        // And never past the handle the mapping was made through: a mapping
+        // made with no permissions through a MAP-only handle must not become
+        // readable here (tests/stress, `rights-map-noread-protect`).
+        let needed = flags.required_rights().0 & !Rights::MAP.0;
+        if region.rights.0 & needed != needed {
+            return Err(SpaceError::PermissionEscalation);
+        }
         region.flags = flags;
         let region = region.clone();
         drop(regions);

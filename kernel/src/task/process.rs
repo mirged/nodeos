@@ -182,6 +182,12 @@ impl Process {
         *self.granted.lock()
     }
 
+    /// Keep only the classes in `keep`. Authority only ever narrows.
+    pub fn narrow_granted(&self, keep: CapSet) {
+        let mut granted = self.granted.lock();
+        *granted = granted.and(keep);
+    }
+
     /// Lifecycle state.
     pub fn state(&self) -> ProcessState {
         *self.state.lock()

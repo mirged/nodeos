@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hostile-userspace stress suite: boot NodeOS once per case, run
-# `/bin/stress.nxf <case>` from the shell, and decide from the serial log
+# `/tmp/stress.nxf <case>` from the shell, and decide from the serial log
 # whether the kernel held up.
 #
 #   tests/stress/run.sh                 every case
@@ -14,9 +14,10 @@
 #          or the case itself detecting a bypass
 #   ERROR  the case could not set itself up, or the harness could not drive it
 #
-# Safety: everything runs inside QEMU. Each boot uses a scratch copy of
-# build/disk.img (build/stress/disk.img), so the real disk image is never
-# written to, and the guest's only network is QEMU user-mode NAT.
+# Safety: everything runs inside QEMU. Each boot uses a scratch copy of the
+# base disk (STRESS_BASE_DISK, default build/disk.img; NodeFS or FAT) at
+# build/stress/disk.img, so the base image is never written to, and the
+# guest's only network is QEMU user-mode NAT.
 #
 # Environment: ACCEL (default: KVM when /dev/kvm is usable), MEMORY (512M; the
 # quota and leak cases assume 512M), CASE_TIMEOUT, BOOTWAIT, PORT (first of a
@@ -27,7 +28,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 NAME=stress
 OUT="${ROOT}/build/stress"
 STRESS_NXF="${OUT}/stress.nxf"
-BASE_DISK="${ROOT}/build/disk.img"
+BASE_DISK="${STRESS_BASE_DISK:-${ROOT}/build/disk.img}"
+GUEST_NXF=/tmp/stress.nxf
 BASE_PORT="${PORT:-45600}"
 CASE_TIMEOUT="${CASE_TIMEOUT:-150}"
 LIVE_TIMEOUT="${LIVE_TIMEOUT:-40}"
@@ -65,7 +67,6 @@ CASES=("$@")
 for required in "${ROOT}/build/nodeos.iso" "${BASE_DISK}" "${STRESS_NXF}"; do
     [[ -f "${required}" ]] || { echo "stress: ${required} not found; run 'make test-stress' (or 'make && make stress')" >&2; exit 2; }
 done
-command -v mcopy >/dev/null || { echo "stress: mcopy (mtools) is required" >&2; exit 2; }
 
 mkdir -p "${OUT}"
 export DISK="${OUT}/disk.img"
@@ -130,28 +131,28 @@ run_case() {
     export LOG="${OUT}/${case}.log"
     export PORT=$(( BASE_PORT + index ))
     cp "${BASE_DISK}" "${DISK}"
-    mcopy -o -i "${DISK}" "${STRESS_NXF}" ::/bin/stress.nxf
+    "${ROOT}/scripts/disk" put "${DISK}" "${STRESS_NXF}" "${GUEST_NXF}" >/dev/null
 
     local started=${SECONDS}
     echo "stress: [${case}] booting QEMU (log: build/stress/${case}.log)"
     boot_guest
     sleep "${BOOTWAIT}"
     echo "stress: [${case}]   waiting for the disk to mount..."
-    if ! wait_for_log "fs: FAT16 mounted\|fs: FAT32 mounted" 40; then
+    if ! wait_for_log "fs: [A-Za-z0-9]* mounted" 40; then
         VERDICT=ERROR; DETAIL="the guest never mounted its disk"
         shutdown_guest
         return
     fi
     sleep 1
-    echo "stress: [${case}]   typing 'run /bin/stress.nxf ${case}' at the shell"
-    type_line "run /bin/stress.nxf ${case}"
+    echo "stress: [${case}]   typing 'run ${GUEST_NXF} ${case}' at the shell"
+    type_line "run ${GUEST_NXF} ${case}"
     echo "stress: [${case}]   waiting for a verdict (up to $(case_timeout "${case}")s)"
 
     if await_case "${case}"; then
         # The case returned; make sure it did not leave the machine wedged.
         sleep 1
         echo "stress: [${case}]   case returned ${VERDICT}; checking the system is still alive"
-        type_line "run /bin/stress.nxf alive"
+        type_line "run ${GUEST_NXF} alive"
         if ! wait_for_log "STRESS-RESULT alive PASS" "${LIVE_TIMEOUT}"; then
             if plain_log | grep -q "NodeOS kernel panic"; then
                 VERDICT=FAIL; DETAIL="kernel panicked after the case returned: $(panic_summary)"

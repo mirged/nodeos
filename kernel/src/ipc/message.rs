@@ -226,4 +226,7 @@ pub enum MessageError {
     HandleNotTransferable,
     /// A capability has been revoked.
     HandleRevoked,
+    /// An endpoint sent into its own queue: nothing could ever receive it,
+    /// so it, and everything queued on it, would never be freed.
+    SelfCycle,
 }

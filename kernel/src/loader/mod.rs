@@ -205,6 +205,11 @@ fn load_parsed(
             return Err(LoadError::CapabilityDenied(class));
         }
     }
+    // A program holds only what it declares. Whoever created the process
+    // may have asked for more (the shell asks for everything it has), and
+    // without this every program would run with its launcher's full
+    // authority (tests/stress, `caps-undeclared`).
+    process.narrow_granted(requirements.required.or(requirements.optional));
 
     let header = image.header();
     let base = if header.image_base != 0 { header.image_base } else { crate::mm::layout::PROGRAM_BASE };

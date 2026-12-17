@@ -291,6 +291,16 @@ fn sys_process_create(args: &Args) -> Result<i64, Error> {
     Ok(handle.0 as i64)
 }
 
+/// A thread's first `rip` and `rsp` must be lower-half user addresses. A
+/// non-canonical one would make `iretq` fault in ring 0, after `swapgs`,
+/// which the kernel cannot recover from (tests/stress, `thread-noncanon-*`).
+fn check_user_entry(entry: u64, stack: u64) -> Result<(), Error> {
+    if entry >= crate::mm::layout::USER_END || stack >= crate::mm::layout::USER_END {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(())
+}
+
 /// `process_start(process, entry, stack, bootstrap_handle) -> status`
 ///
 /// The bootstrap handle is *moved* into the child and delivered in `RDI`. It is
@@ -299,6 +309,7 @@ fn sys_process_create(args: &Args) -> Result<i64, Error> {
 /// authority auditable: read one channel's traffic and you have seen everything
 /// it was ever given.
 fn sys_process_start(args: &Args) -> Result<i64, Error> {
+    check_user_entry(args.a1, args.a2)?;
     let parent = current()?;
     let handle = parent
         .handles()
@@ -439,6 +450,7 @@ fn sys_process_exit(args: &Args) -> Result<i64, Error> {
 /// itself, and a C runtime's `pthread_create` has no handle to itself to
 /// name.
 fn sys_thread_create(args: &Args) -> Result<i64, Error> {
+    check_user_entry(args.a1, args.a2)?;
     let caller = current()?;
     let target = if args.a0 == 0 {
         caller.clone()

@@ -114,6 +114,13 @@ impl Channel {
     pub fn send(&self, message: Message) -> Result<(), ChannelError> {
         message.validate()?;
         let peer = self.peer().ok_or(ChannelError::PeerClosed)?;
+        // The receiving endpoint itself must not ride in the message. Queued
+        // on itself, it could only be received through itself, so it would
+        // keep itself alive for ever (tests/stress, `chan-self-cycle`).
+        let receiver = Arc::as_ptr(&peer) as *const u8;
+        if message.handles.iter().any(|h| Arc::as_ptr(h.object()) as *const u8 == receiver) {
+            return Err(ChannelError::Message(MessageError::SelfCycle));
+        }
 
         let non_blocking = message.flags.contains(MessageFlags::NON_BLOCKING);
         let cost = message.cost();
