@@ -118,6 +118,10 @@ pub unsafe fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: 
         Ok(base) => {
             if flags & MAP_ANONYMOUS == 0 {
                 if let Some(path) = crate::fs::file_path(fd) {
+                    // LX_MAPS: code mappings, for scripts/prof-report.py.
+                    if prot & PROT_EXEC != 0 && crate::MAPS.load(core::sync::atomic::Ordering::Relaxed) {
+                        libnode::println!("lx: map {base:#x} {len:#x} {offset:#x} {path}");
+                    }
                     FILE_MAPS.lock().push((base as u64, len, offset, path));
                 }
             }

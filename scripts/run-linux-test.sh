@@ -65,9 +65,18 @@ wait_for_exit 5 120 || { echo "run-linux-test: FAIL -- sort did not finish" >&2;
 expect "infantry"
 expect "tanks"
 expected_sum=$(sha256sum "${ROOT}/build/linux-tests/words.txt" | cut -d' ' -f1)
-type_line "run /system/commands/linux.nxf /system/linux/usr/bin/sha256sum /home/linux/words.txt"
+type_line "LX_SUMMARY=1 run /system/commands/linux.nxf /system/linux/usr/bin/sha256sum /home/linux/words.txt"
 wait_for_exit 6 120 || { echo "run-linux-test: FAIL -- sha256sum did not finish" >&2; exit 1; }
 expect "${expected_sum}  /home/linux/words.txt"
+# LX_SUMMARY: the strace -c table at exit names the syscalls it counted.
+for row in "% time" " openat" " read" " exit_group"; do
+    if plain_log | grep -qF "lx: summary: " && plain_log | grep "lx: summary: " | grep -qF -- "${row}"; then
+        echo "run-linux-test: OK   LX_SUMMARY row:${row}"
+    else
+        echo "run-linux-test: FAIL -- LX_SUMMARY table lacks${row}" >&2
+        fail=1
+    fi
+done
 type_line "run /system/commands/linux.nxf /system/linux/usr/bin/ls -1 /home/linux"
 wait_for_exit 7 120 || { echo "run-linux-test: FAIL -- ls did not finish" >&2; exit 1; }
 expect "hello-dynamic"

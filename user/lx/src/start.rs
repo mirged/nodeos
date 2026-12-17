@@ -82,6 +82,12 @@ fn start(mut env: Env) -> i32 {
     if env.var("LX_TRACE").is_some() {
         crate::TRACE.store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    if env.var("LX_MAPS").is_some() {
+        crate::MAPS.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    if env.var("LX_SUMMARY").is_some() {
+        crate::SUMMARY.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     if env.var("LX_STATS").is_some() {
         crate::STATS.store(true, core::sync::atomic::Ordering::Relaxed);
     }

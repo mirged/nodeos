@@ -42,6 +42,7 @@ mod relay;
 mod signal;
 mod spawn;
 mod start;
+mod sysnames;
 mod thread;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -256,6 +257,73 @@ pub(crate) static TRACE: AtomicBool = AtomicBool::new(false);
 /// (`LX_STATS`): what a program costs in calls, without a trace's slowdown.
 pub(crate) static STATS: AtomicBool = AtomicBool::new(false);
 
+/// Count, time and tally the errors of every Linux syscall, and print a
+/// table when the program exits (`LX_SUMMARY`), like `strace -c`.
+pub(crate) static SUMMARY: AtomicBool = AtomicBool::new(false);
+
+/// Log every executable file mapping (`LX_MAPS`), so profiler samples
+/// (`prof`, `scripts/prof-report.py`) can be named.
+pub(crate) static MAPS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) mod summary {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    const SLOTS: usize = crate::sysnames::NAMES.len();
+    static CALLS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    static NANOS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    static ERRORS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    static MISSING: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    static OTHER: AtomicU64 = AtomicU64::new(0);
+
+    pub fn record(n: i64, result: i64, nanos: u64) {
+        let Some(i) = usize::try_from(n).ok().filter(|&i| i < SLOTS) else {
+            OTHER.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        CALLS[i].fetch_add(1, Ordering::Relaxed);
+        NANOS[i].fetch_add(nanos, Ordering::Relaxed);
+        if (-4095..0).contains(&result) {
+            ERRORS[i].fetch_add(1, Ordering::Relaxed);
+            if result == -crate::errno::ENOSYS {
+                MISSING[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The table, busiest by time first, to the kernel log.
+    pub fn print() {
+        let mut rows: alloc::vec::Vec<usize> = (0..SLOTS).filter(|&i| CALLS[i].load(Ordering::Relaxed) > 0).collect();
+        rows.sort_unstable_by_key(|&i| core::cmp::Reverse(NANOS[i].load(Ordering::Relaxed)));
+        let total_ns: u64 = rows.iter().map(|&i| NANOS[i].load(Ordering::Relaxed)).sum();
+        let total_calls: u64 = rows.iter().map(|&i| CALLS[i].load(Ordering::Relaxed)).sum();
+        libnode::println!("lx: summary: % time     seconds  usecs/call     calls    errors syscall");
+        for &i in &rows {
+            let (calls, ns, errors) =
+                (CALLS[i].load(Ordering::Relaxed), NANOS[i].load(Ordering::Relaxed), ERRORS[i].load(Ordering::Relaxed));
+            let percent = if total_ns == 0 { 0.0 } else { ns as f64 * 100.0 / total_ns as f64 };
+            let missing = if MISSING[i].load(Ordering::Relaxed) > 0 { "  (ENOSYS)" } else { "" };
+            libnode::println!(
+                "lx: summary: {percent:6.2} {:11.6} {:11} {calls:9} {errors:9} {}{missing}",
+                ns as f64 / 1e9,
+                ns / 1000 / calls,
+                crate::sysnames::name(i as i64),
+            );
+        }
+        libnode::println!(
+            "lx: summary: 100.00 {:11.6} {:>11} {total_calls:9} {:>9} total ({} out of range)",
+            total_ns as f64 / 1e9,
+            "",
+            "",
+            OTHER.load(Ordering::Relaxed)
+        );
+        let missing: alloc::vec::Vec<_> =
+            (0..SLOTS).filter(|&i| MISSING[i].load(Ordering::Relaxed) > 0).map(|i| crate::sysnames::name(i as i64)).collect();
+        if !missing.is_empty() {
+            libnode::println!("lx: summary: answered ENOSYS: {}", missing.join(" "));
+        }
+    }
+}
+
 pub(crate) mod stats {
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -297,6 +365,18 @@ pub(crate) fn restartable(n: i64) -> bool {
 }
 
 pub(crate) unsafe fn dispatch(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    if !SUMMARY.load(Ordering::Relaxed) {
+        // SAFETY: forwarded contract.
+        return unsafe { dispatch_call(n, a, b, c, d, e, f) };
+    }
+    let start = libnode::clock_ns();
+    // SAFETY: forwarded contract.
+    let result = unsafe { dispatch_call(n, a, b, c, d, e, f) };
+    summary::record(n, result, libnode::clock_ns().saturating_sub(start));
+    result
+}
+
+unsafe fn dispatch_call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
     // SAFETY (for every arm): the pointer arguments come from musl with the
     // meaning the Linux ABI gives them; see `__lx_syscall`.
     unsafe {
@@ -616,6 +696,11 @@ pub(crate) fn exit(code: i32) -> ! {
     // restoring the console would leave the next reader getting keys.
     fs::reset_console_mode();
     fs::flush_mirrors();
+    if SUMMARY.load(Ordering::Relaxed) {
+        // exit_group never returns to be timed: count it here.
+        summary::record(nr::EXIT_GROUP, 0, 0);
+        summary::print();
+    }
     libnode::println!("lx: exited with {code}");
     libnode::exit(code)
 }
