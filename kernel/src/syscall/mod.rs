@@ -230,6 +230,7 @@ fn dispatch(syscall: Syscall, args: &Args, frame: &mut TrapFrame) -> Result<i64,
         }
         Syscall::SystemSnapshot => sys_system_snapshot(args),
         Syscall::ProfileControl => sys_profile_control(args),
+        Syscall::ProcessKillPid => sys_process_kill_pid(args),
         Syscall::ThreadGetFsBase => Ok(sched::current_thread().ok_or(Error::BadState)?.fs_base() as i64),
         Syscall::GuestCreate => sys_guest_create(),
         Syscall::GuestMap => sys_guest_map(args),
@@ -1431,6 +1432,30 @@ fn sys_object_signal(args: &Args) -> Result<i64, Error> {
     }
     handle.object().header().signals().update(set, clear);
     Ok(0)
+}
+
+/// `process_kill_pid(pid, code)`; see `nodeos_abi::Syscall`.
+fn sys_process_kill_pid(args: &Args) -> Result<i64, Error> {
+    let caller = current()?;
+    if !caller.granted().contains(CapClass::Debug) {
+        return Err(Error::AccessDenied);
+    }
+    let target = crate::task::process::all()
+        .into_iter()
+        .find(|process| process.pid() as u64 == args.a0)
+        .ok_or(Error::NotFound)?;
+    if Arc::ptr_eq(&target, &caller) || Arc::ptr_eq(&target, sched::kernel_process()) {
+        return Err(Error::InvalidArgument);
+    }
+    match target.state() {
+        crate::task::process::ProcessState::Building => Err(Error::BadState),
+        crate::task::process::ProcessState::Terminated => Err(Error::NotFound),
+        _ => {
+            crate::info!("process {} ({}) killed by pid {}", target.pid(), target.name(), caller.pid());
+            target.terminate(args.a1 as i64);
+            Ok(0)
+        }
+    }
 }
 
 /// `profile_control(op, arg, buf, len)`; see `nodeos_abi::Syscall`.

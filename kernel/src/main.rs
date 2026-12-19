@@ -271,6 +271,7 @@ pub extern "C" fn kmain(magic: u32, info: u64) -> ! {
         arch::x86_64::qemu::power_off(ok);
     }
 
+    launch::start_supervisor(launched, devices);
     info!("entering the idle loop");
     sched::idle_loop()
 }

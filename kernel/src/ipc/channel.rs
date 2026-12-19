@@ -65,6 +65,9 @@ pub struct Channel {
     peer: IrqSpinLock<Weak<Channel>>,
     /// Threads blocked waiting for room in *this* endpoint's inbox.
     space_available: crate::obj::WaitQueue,
+    /// Bumped by [`Channel::interrupt_calls`]: a `call` that started before
+    /// gives up its reply.
+    epoch: core::sync::atomic::AtomicU64,
 }
 
 impl Channel {
@@ -78,6 +81,7 @@ impl Channel {
                 inbox: IrqSpinLock::new(Inbox { queue: VecDeque::new(), bytes: 0, closed: false }),
                 peer: IrqSpinLock::new(Weak::new()),
                 space_available: crate::obj::WaitQueue::new(),
+                epoch: core::sync::atomic::AtomicU64::new(0),
             })
         };
         let a = make();
@@ -295,6 +299,8 @@ impl Channel {
     /// This is the shape almost every NodeOS service call takes, and having it
     /// in the kernel means one blocking point and one wakeup instead of two.
     pub fn call(&self, mut request: Message) -> Result<Message, ChannelError> {
+        use core::sync::atomic::Ordering;
+        let epoch = self.epoch.load(Ordering::Acquire);
         let txid = if request.txid == 0 { next_txid() } else { request.txid };
         request.txid = txid;
         request.flags = request.flags.or(MessageFlags::REQUEST);
@@ -314,10 +320,15 @@ impl Channel {
             if thread.upcall_pending() {
                 return Err(ChannelError::Interrupted);
             }
+            // The service behind this channel was restarted: the request
+            // went down with it, and no reply is coming.
+            if self.epoch.load(Ordering::Acquire) != epoch {
+                return Err(ChannelError::Interrupted);
+            }
             self.header.signals().queue().park(&thread);
             // Re-check under the parked state so a reply that arrived while we
             // were registering does not leave us asleep forever.
-            if !self.has_reply(txid) && !self.is_peer_closed() {
+            if !self.has_reply(txid) && !self.is_peer_closed() && self.epoch.load(Ordering::Acquire) == epoch {
                 crate::sched::block_current();
             }
             self.header.signals().queue().unpark(&thread);
@@ -348,6 +359,14 @@ impl Channel {
         }
 
         drop(dropped); // <-- Message::drop now intercepts this and flattens the universe!
+    }
+
+    /// End every `call` waiting on this endpoint with `Interrupted`: the
+    /// service it was talking to has gone, taking the request with it, and
+    /// a new instance now serves the same channel. Callers retry.
+    pub fn interrupt_calls(&self) {
+        self.epoch.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        self.header.signals().queue().wake_all();
     }
 
     /// Rights a freshly created endpoint handle should carry.

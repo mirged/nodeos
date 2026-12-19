@@ -139,7 +139,20 @@ pub struct Launched {
     pub control: Arc<Channel>,
     /// Module name.
     pub name: alloc::string::String,
+    /// The service ends of the connections the launcher introduced to it.
+    /// Holding them keeps each endpoint alive past the process, so a
+    /// restarted instance takes over the same channels and its clients
+    /// never see `PEER_CLOSED` ([`start_supervisor`]).
+    pub served: crate::sync::SpinLock<Vec<Arc<Channel>>>,
+    /// The NXF image, kept for a service that may have to be started again.
+    pub image: Option<Vec<u8>>,
 }
+
+/// Services the supervisor starts again when they exit. Each owns only a
+/// device and the connections it serves, so a fresh instance can take over
+/// both. The display broker and the console hold the screen and the
+/// sessions on it, which a new instance could not take over this way.
+pub const RESTARTABLE: &[&str] = &["fs", "net", "audio", "usb"];
 
 /// A boot module that is data rather than an executable: no NXF magic, so
 /// nothing to launch. It is turned into a memory object and handed to the
@@ -209,6 +222,7 @@ fn connect_to(launched: &[Launched], service: &str, client: &str) -> Option<Hand
     };
 
     let (client_end, server_end) = Channel::create_pair();
+    entry.served.lock().push(server_end.clone());
     let mut connect = Message::empty(proto::CONNECT);
     connect.handles.push(Handle::root(server_end, Channel::default_rights()));
     if entry.control.send(connect).is_err() {
@@ -288,46 +302,7 @@ pub unsafe fn launch_boot_modules(boot_info: &BootInfo, devices: &BootDevices) -
             "console" => connect_to(&launched, "display", name).into_iter().collect(),
             // The two input devices first, with WRITE so the driver can feed
             // them (nothing else holds that right), then each controller.
-            "usb" => {
-                let mut handles = alloc::vec![
-                    Handle::root(devices.keyboard.clone(), devices.keyboard.default_rights().or(Rights::WRITE)),
-                    Handle::root(devices.pointer.clone(), devices.pointer.default_rights().or(Rights::WRITE)),
-                ];
-                for controller in &devices.usb {
-                    handles.push(Handle::root(controller.clone(), controller.default_rights()));
-                }
-                if devices.usb.is_empty() {
-                    crate::warn!("usb launched with no xHCI controller to drive");
-                }
-                handles
-            }
-            // The audio service is handed the sound card the same way the
-            // display broker is handed the screen: one device capability, held by
-            // one process, for the lifetime of the boot.
-            "audio" => devices
-                .audio
-                .as_ref()
-                .map(|device| alloc::vec![Handle::root(device.clone(), device.default_rights())])
-                .unwrap_or_else(|| {
-                    crate::warn!("audio launched with no sound card to drive");
-                    Vec::new()
-                }),
-            "fs" => devices
-                .storage
-                .as_ref()
-                .map(|device| alloc::vec![Handle::root(device.clone(), device.default_rights())])
-                .unwrap_or_else(|| {
-                    crate::warn!("fs launched with no disk to serve");
-                    Vec::new()
-                }),
-            "net" => devices
-                .network
-                .as_ref()
-                .map(|device| alloc::vec![Handle::root(device.clone(), device.default_rights())])
-                .unwrap_or_else(|| {
-                    crate::warn!("net launched with no Ethernet controller to drive");
-                    Vec::new()
-                }),
+            "usb" | "audio" | "fs" | "net" => device_handles(name, devices),
             // The shell reads its capabilities positionally: the console
             // first, the filesystem second. A boot with no `fs` module gives
             // it one handle and the shell's file commands report that they
@@ -380,7 +355,10 @@ pub unsafe fn launch_boot_modules(boot_info: &BootInfo, devices: &BootDevices) -
         };
 
         match launch_one(name, bytes, extra_handles) {
-            Ok(entry) => {
+            Ok(mut entry) => {
+                if RESTARTABLE.contains(&entry.name.as_str()) {
+                    entry.image = Some(Vec::from(bytes));
+                }
                 crate::info!(
                     "launched {:?} as pid {} with capabilities {:?}",
                     entry.name,
@@ -398,6 +376,39 @@ pub unsafe fn launch_boot_modules(boot_info: &BootInfo, devices: &BootDevices) -
         crate::warn!("no boot modules were supplied; userspace will not start");
     }
     launched
+}
+
+/// The device handles a driver service is started with, at boot and again
+/// on a restart. The audio service is handed the sound card the same way
+/// the display broker is handed the screen: one device capability, held by
+/// one process at a time.
+fn device_handles(name: &str, devices: &BootDevices) -> Vec<Handle> {
+    let one = |device: &Option<Arc<Device>>, what: &str| match device {
+        Some(device) => alloc::vec![Handle::root(device.clone(), device.default_rights())],
+        None => {
+            crate::warn!("{name} launched with no {what} to drive");
+            Vec::new()
+        }
+    };
+    match name {
+        "usb" => {
+            let mut handles = alloc::vec![
+                Handle::root(devices.keyboard.clone(), devices.keyboard.default_rights().or(Rights::WRITE)),
+                Handle::root(devices.pointer.clone(), devices.pointer.default_rights().or(Rights::WRITE)),
+            ];
+            for controller in &devices.usb {
+                handles.push(Handle::root(controller.clone(), controller.default_rights()));
+            }
+            if devices.usb.is_empty() {
+                crate::warn!("usb launched with no xHCI controller to drive");
+            }
+            handles
+        }
+        "audio" => one(&devices.audio, "sound card"),
+        "fs" => one(&devices.storage, "disk"),
+        "net" => one(&devices.network, "Ethernet controller"),
+        _ => Vec::new(),
+    }
 }
 
 fn launch_one(name: &str, bytes: &[u8], extra_handles: Vec<Handle>) -> Result<Launched, LoadError> {
@@ -486,8 +497,136 @@ fn launch_one(name: &str, bytes: &[u8], extra_handles: Vec<Handle>) -> Result<La
         process,
         control: parent_end,
         name: alloc::string::String::from(module_name),
+        served: crate::sync::SpinLock::new(Vec::new()),
+        image: None,
     })
 }
+
+// ---------------------------------------------------------------------------
+// Restarting services
+// ---------------------------------------------------------------------------
+
+/// Restarts allowed within [`RESTART_WINDOW_NS`] before the supervisor gives
+/// up on a service that dies as soon as it starts.
+const MAX_RESTARTS: usize = 5;
+const RESTART_WINDOW_NS: u64 = 60 * crate::time::NANOS_PER_SEC;
+/// How often the supervisor looks.
+const SUPERVISE_PERIOD_NS: u64 = 100_000_000;
+
+struct Supervised {
+    services: Vec<Launched>,
+    devices: BootDevices,
+    /// Per service name: when it was restarted, within the window.
+    restarts: Vec<(alloc::string::String, Vec<u64>)>,
+}
+
+static SUPERVISED: crate::sync::SpinLock<Option<Supervised>> = crate::sync::SpinLock::new(None);
+
+/// Hand the boot services to a kernel thread that starts [`RESTARTABLE`]
+/// ones again when they exit.
+///
+/// A restart keeps the service's channels. The launcher holds every service
+/// end it created ([`Launched::served`]), so they outlive the process, and
+/// the new instance is introduced to each one again with `CONNECT`, exactly
+/// as at boot. Messages already queued survive. A client loses two things:
+///
+/// * The request the old instance had taken and not answered. The call
+///   waiting for it ends with `Interrupted` (EINTR to a Linux program), and
+///   the client retries.
+/// * Whatever state the service kept, such as open files and sockets.
+pub fn start_supervisor(services: Vec<Launched>, devices: BootDevices) {
+    *SUPERVISED.lock() = Some(Supervised { services, devices, restarts: Vec::new() });
+    if sched::spawn_kernel_thread("supervisor", supervisor, 0, sched::SchedParams::normal()).is_none() {
+        crate::error!("supervisor: could not start; services will not be restarted");
+    }
+}
+
+fn sleep_ns(ns: u64) {
+    let Some(thread) = sched::current_thread() else { return };
+    crate::time::sleep_until(&thread, crate::time::now_ns() + ns);
+    sched::block_current();
+    crate::time::cancel_sleep(&thread);
+}
+
+fn supervisor(_: usize) {
+    let Some(mut state) = SUPERVISED.lock().take() else { return };
+    loop {
+        sleep_ns(SUPERVISE_PERIOD_NS);
+        for index in 0..state.services.len() {
+            use crate::task::ProcessState;
+            let entry = &state.services[index];
+            if entry.process.state() != ProcessState::Terminated || entry.image.is_none() {
+                continue;
+            }
+            let name = entry.name.clone();
+            let now = crate::time::now_ns();
+            let position = match state.restarts.iter().position(|(service, _)| *service == name) {
+                Some(position) => position,
+                None => {
+                    state.restarts.push((name.clone(), Vec::new()));
+                    state.restarts.len() - 1
+                }
+            };
+            let history = &mut state.restarts[position].1;
+            history.retain(|at| now.saturating_sub(*at) < RESTART_WINDOW_NS);
+            if history.len() >= MAX_RESTARTS {
+                crate::error!("supervisor: {name:?} exited {MAX_RESTARTS} times in a minute; leaving it stopped");
+                state.services[index].image = None;
+                continue;
+            }
+            history.push(now);
+            let attempt = history.len();
+            if let Some(replacement) = restart(&state.services[index], &state.devices, attempt) {
+                state.services[index] = replacement;
+            }
+        }
+    }
+}
+
+fn restart(old: &Launched, devices: &BootDevices, attempt: usize) -> Option<Launched> {
+    let name = old.name.as_str();
+    crate::warn!(
+        "supervisor: {name:?} (pid {}) exited with code {}; restarting it (attempt {attempt})",
+        old.process.pid(),
+        old.process.exit_code()
+    );
+    // Connections whose client has gone are dropped here; the others go to
+    // the new instance. A caller waiting on one gives up its request first.
+    let served: Vec<Arc<Channel>> = core::mem::take(&mut *old.served.lock())
+        .into_iter()
+        .filter(|end| !end.is_peer_closed())
+        .collect();
+    for end in &served {
+        if let Some(client) = end.peer() {
+            client.interrupt_calls();
+        }
+    }
+    let image = old.image.as_ref()?;
+    let mut new = match launch_one(name, image, device_handles(name, devices)) {
+        Ok(new) => new,
+        Err(error) => {
+            crate::error!("supervisor: could not start {name:?} again: {error:?}");
+            // Keep the connections for the next attempt.
+            *old.served.lock() = served;
+            return None;
+        }
+    };
+    new.image = old.image.clone();
+    for end in served {
+        let mut connect = Message::empty(proto::CONNECT);
+        connect.handles.push(Handle::root(end.clone(), Channel::default_rights()));
+        if new.control.send(connect).is_ok() {
+            new.served.lock().push(end);
+        }
+    }
+    crate::info!(
+        "supervisor: {name:?} restarted as pid {} with {} connection(s)",
+        new.process.pid(),
+        new.served.lock().len()
+    );
+    Some(new)
+}
+
 
 /// Give `target` a capability, as a launcher would.
 ///

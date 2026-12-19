@@ -97,7 +97,7 @@ QEMU_FLAGS   = -machine q35 -cpu $(QEMU_CPU) -smp $(QEMU_SMP) -m $(QEMU_MEM) \
 .PHONY: all build kernel tools user modules iso disk run run-hoi4 hoi4-disk run-hollywood run-vm test-vm debug sysroot lx lx-apps curl kirc mlcde gcc demo-video \
         test test-fs test-apps test-video test-cc test-edit test-audio test-shell test-desktop test-shell-parser test-fat-read test-terminal test-doom-libc test-lua test-linux test-gl \
         test-net test-curl test-kirc test-gcc \
-        test-shell-features test-editor test-nodefs test-snapshot test-httpd stress test-stress \
+        test-shell-features test-editor test-nodefs test-snapshot test-restart test-httpd stress test-stress \
         fmt clippy clean help
 
 # --- What you actually run --------------------------------------------------
@@ -455,6 +455,10 @@ test-httpd: lx-apps $(ISO) $(DISK)
 # NodeFS snapshots: snapshot and roll back at the shell, check on the host.
 test-snapshot: tools $(ISO) $(DISK)
 	@scripts/run-snapshot-test.sh
+
+# Kill services from the shell; the supervisor restarts them on the same channels.
+test-restart: $(ISO) $(DISK)
+	@scripts/run-restart-test.sh
 
 # The console apps (sysinfo, tree, bench) run from the shell.
 test-apps: $(ISO) $(DISK)

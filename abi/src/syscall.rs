@@ -189,11 +189,16 @@ pub enum Syscall {
     ///
     /// [`ProfileSample`]: crate::types::ProfileSample
     ProfileControl = 60,
+    /// `process_kill_pid(pid, code)`: terminate the process with that id.
+    /// Needs the `DEBUG` class: it reaches any process, with no handle to
+    /// it, which is what testing a service's restart needs and nothing else
+    /// should. The kernel's own and the caller's are refused.
+    ProcessKillPid = 61,
 }
 
 impl Syscall {
     /// Highest implemented syscall number.
-    pub const MAX: u64 = Self::ProfileControl as u64;
+    pub const MAX: u64 = Self::ProcessKillPid as u64;
 
     /// Decode a raw syscall number.
     pub const fn from_u64(value: u64) -> Option<Self> {
@@ -262,7 +267,8 @@ impl Syscall {
             57 => Self::VcpuSetState,
             58 => Self::DeviceWrite,
             59 => Self::SystemSnapshot,
-            _ => Self::ProfileControl,
+            60 => Self::ProfileControl,
+            _ => Self::ProcessKillPid,
         })
     }
 
@@ -304,6 +310,7 @@ impl Syscall {
             Self::DeviceWrite => "device_write",
             Self::SystemSnapshot => "system_snapshot",
             Self::ProfileControl => "profile_control",
+            Self::ProcessKillPid => "process_kill_pid",
             Self::ThreadSetFsBase => "thread_set_fs_base",
             Self::FutexWait => "futex_wait",
             Self::FutexWake => "futex_wake",
